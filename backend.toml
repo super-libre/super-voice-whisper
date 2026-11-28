@@ -120,6 +120,29 @@
   target = "aarch64-unknown-linux-gnu"
   accel  = "cpu"
 
+# macOS. Metal is the GPU path on every Mac, Apple Silicon or an Intel one's
+# AMD or Intel GPU. Like the CUDA builds, the Metal ones run on the CPU too, so
+# they list both; the CPU builds are for a Mac the daemon finds no Metal on.
+[[assets.subprocess]]
+  file   = "whisper-aarch64-apple-darwin-metal.tar.gz"
+  target = "aarch64-apple-darwin"
+  accel  = ["metal", "cpu"]
+
+[[assets.subprocess]]
+  file   = "whisper-aarch64-apple-darwin-cpu.tar.gz"
+  target = "aarch64-apple-darwin"
+  accel  = "cpu"
+
+[[assets.subprocess]]
+  file   = "whisper-x86_64-apple-darwin-metal.tar.gz"
+  target = "x86_64-apple-darwin"
+  accel  = ["metal", "cpu"]
+
+[[assets.subprocess]]
+  file   = "whisper-x86_64-apple-darwin-cpu.tar.gz"
+  target = "x86_64-apple-darwin"
+  accel  = "cpu"
+
 [[models]]
   name                   = "whisper-tiny"
   # Every model here takes the user's dictation context as `x-voice-prompt` and
