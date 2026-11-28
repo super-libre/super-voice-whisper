@@ -4,6 +4,10 @@
 //!   SUPER_VOICE_TEST_WHISPER=1 SUPER_VOICE_BACKEND_DIR=<dir> \
 //!   cargo test --test transcribe_e2e -- --nocapture
 //!
+//! The model loads on the CPU; set SUPER_VOICE_TEST_DEVICE=<device> (e.g.
+//! `metal` or `cuda`) to load on a GPU instead, which also asserts the backend
+//! reports that device rather than falling back to the CPU.
+//!
 //! Audio defaults to the bundled tests/data/jfk.wav; override with
 //! SUPER_VOICE_TEST_AUDIO=<wav>. Set SUPER_VOICE_TEST_EXPECT=<substr> to assert the
 //! transcription contains a phrase (the bundled clip is the JFK "ask not" line).
@@ -31,6 +35,26 @@ fn read_wav_mono_f32(path: &str) -> (Vec<f32>, u32) {
     (samples, spec.sample_rate)
 }
 
+/// The device the real-model tests load on: `SUPER_VOICE_TEST_DEVICE`, or the CPU.
+fn test_device() -> String {
+    std::env::var("SUPER_VOICE_TEST_DEVICE").unwrap_or_else(|_| "cpu".to_string())
+}
+
+/// Load `whisper-tiny` on [`test_device`], wait for ready, and check the backend
+/// landed on that device.
+async fn load_ready(backend: &Backend) {
+    let device = test_device();
+    assert_eq!(backend.load("whisper-tiny", &device).await, 202);
+    let status = backend
+        .wait_for_state(&["ready"], Duration::from_mins(10))
+        .await;
+    assert_eq!(
+        status["device"], device,
+        "model loaded on {} instead of {device}",
+        status["device"]
+    );
+}
+
 #[tokio::test]
 async fn transcribe_real_model() {
     if std::env::var("SUPER_VOICE_TEST_WHISPER").is_err() {
@@ -48,10 +72,7 @@ async fn transcribe_real_model() {
         .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/jfk.wav").to_string());
 
     let backend = Backend::spawn(&backend_dir).await;
-    assert_eq!(backend.load("whisper-tiny", "cpu").await, 202);
-    backend
-        .wait_for_state(&["ready"], Duration::from_mins(10))
-        .await;
+    load_ready(&backend).await;
 
     let (samples, sr) = read_wav_mono_f32(&audio_path);
     let (code, body) = backend.transcribe(&samples, sr).await;
@@ -83,10 +104,7 @@ async fn auto_detect_real_model() {
         .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/jfk.wav").to_string());
 
     let backend = Backend::spawn(&backend_dir).await;
-    assert_eq!(backend.load("whisper-tiny", "cpu").await, 202);
-    backend
-        .wait_for_state(&["ready"], Duration::from_mins(10))
-        .await;
+    load_ready(&backend).await;
 
     let (samples, sr) = read_wav_mono_f32(&audio_path);
     let (code, body) = backend

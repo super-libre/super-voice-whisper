@@ -5,11 +5,11 @@
 # Default: build release
 default: build-release
 
-# Compiles with debug profile. Usage: just build-debug [--features cuda]
+# Compiles with debug profile. Usage: just build-debug [--features cuda|metal]
 build-debug *args:
     cargo build {{ args }}
 
-# Compiles with release profile. Usage: just build-release [--features cuda]
+# Compiles with release profile. Usage: just build-release [--features cuda|metal]
 build-release *args:
     cargo build --release --locked {{ args }}
 
@@ -17,7 +17,7 @@ build-release *args:
 # this directory can be installed with the daemon's Import-from-dir path. Cargo
 # already names the artifact that, and the release workflow tarballs it under the
 # same name, so a local install and a published one stage the same bytes under
-# the same name. Usage: just stage [--features cuda]
+# the same name. Usage: just stage [--features cuda|metal]
 stage *args: (build-release args)
     cp target/release/super-voice-backend-whisper super-voice-backend-whisper
     @echo "staged super-voice-backend-whisper — this directory is now installable with Import from dir"

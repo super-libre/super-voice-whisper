@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use byteorder::{LittleEndian, ReadBytesExt};
-use candle_core::utils::cuda_is_available;
+use candle_core::utils::{cuda_is_available, metal_is_available};
 use candle_core::{Device, IndexOp, Tensor};
 use candle_nn::{VarBuilder, ops::softmax};
 use candle_transformers::models::whisper::{self as m, Config, audio};
@@ -82,17 +82,7 @@ impl WhisperEngine {
         let files = resolve_files(model_dir)?;
         let is_english_only = is_english_only_model(model_name);
 
-        let device = if !force_cpu && cuda_is_available() {
-            info!("Whisper: using CUDA device");
-            Device::new_cuda(0).context("Failed to create CUDA device")?
-        } else {
-            if force_cpu {
-                info!("Whisper: using CPU (forced)");
-            } else {
-                info!("Whisper: using CPU (CUDA not available)");
-            }
-            Device::Cpu
-        };
+        let device = select_device(force_cpu)?;
 
         let config_str = std::fs::read_to_string(&files.config)
             .with_context(|| format!("read {}", files.config.display()))?;
@@ -465,6 +455,33 @@ struct ModelFiles {
     config: PathBuf,
     tokenizer: PathBuf,
     weights: PathBuf,
+}
+
+/// Picks the device a model loads on: CUDA when this is a CUDA build and a GPU
+/// is present, Metal when this is a Metal build, and the CPU otherwise or when
+/// the load asked for it. A Mac without a usable Metal device (a VM, say)
+/// falls back to the CPU rather than failing the load.
+fn select_device(force_cpu: bool) -> Result<Device> {
+    if force_cpu {
+        info!("Whisper: using CPU (forced)");
+        return Ok(Device::Cpu);
+    }
+    if cuda_is_available() {
+        info!("Whisper: using CUDA device");
+        return Device::new_cuda(0).context("Failed to create CUDA device");
+    }
+    if metal_is_available() {
+        match Device::new_metal(0) {
+            Ok(device) => {
+                info!("Whisper: using Metal device");
+                return Ok(device);
+            }
+            Err(e) => warn!("Whisper: Metal device unavailable ({e}); using CPU"),
+        }
+    } else {
+        info!("Whisper: using CPU (no GPU available)");
+    }
+    Ok(Device::Cpu)
 }
 
 fn resolve_files(dir: &Path) -> Result<ModelFiles> {
