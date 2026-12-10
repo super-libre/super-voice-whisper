@@ -4,12 +4,15 @@
 //! `SUPER_VOICE_BACKEND_DIR/models/<name>`. A Super STT daemon sets those as
 //! `SUPER_STT_BACKEND_*`, which are read when the others are not set.
 //! Self-contained — no Super Voice deps.
+//!
+//! On Windows, `SUPER_VOICE_BACKEND_SOCKET` names a pipe (`\\.\pipe\...`)
+//! instead, which the daemon creates and hands down. See `serve`.
 
 #![allow(clippy::doc_markdown)]
 
 use std::convert::Infallible;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
@@ -24,6 +27,7 @@ use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use serde::Deserialize;
 use serde_json::{Value, json};
+#[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 
@@ -35,10 +39,13 @@ use super_voice_backend_whisper::inference::WhisperEngine;
 /// `400 invalid_model` per docs/protocol/backend/contract.md.
 const PROVIDER: &str = "local_whisper";
 
-/// Names the Unix socket to bind.
+/// Names the Unix socket to bind, or on Windows the pipe to serve.
 const ENV_SOCKET: &str = "SUPER_VOICE_BACKEND_SOCKET";
 /// Names the backend's own directory, which holds the downloaded weights.
 const ENV_DIR: &str = "SUPER_VOICE_BACKEND_DIR";
+/// Windows only: the handle of the pipe instance the daemon hands down.
+#[cfg(windows)]
+const ENV_PIPE_HANDLE: &str = "SUPER_VOICE_BACKEND_PIPE_HANDLE";
 
 /// One of the `ENV_*` variables, or its Super STT spelling when it is not set.
 ///
@@ -110,28 +117,101 @@ async fn main() -> anyhow::Result<()> {
 
     let app = router(state);
 
+    serve(&socket, app).await
+}
+
+/// Serve `app` on the pathname Unix socket `socket`, one task per connection.
+#[cfg(unix)]
+async fn serve(socket: &Path, app: Router) -> anyhow::Result<()> {
     if let Some(parent) = socket.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(socket);
     let listener =
-        UnixListener::bind(&socket).with_context(|| format!("bind {}", socket.display()))?;
+        UnixListener::bind(socket).with_context(|| format!("bind {}", socket.display()))?;
     log::info!("whisper backend serving /v1 on {}", socket.display());
 
     loop {
         let (stream, _) = listener.accept().await?;
-        let app = app.clone();
-        tokio::spawn(async move {
-            let io = TokioIo::new(stream);
-            let svc = TowerToHyperService::new(app);
-            if let Err(e) = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, svc)
-                .await
-            {
-                log::debug!("connection ended: {e}");
-            }
-        });
+        spawn_connection(stream, app.clone());
     }
+}
+
+/// Serve `app` on the named pipe `pipe`, one task per connection.
+///
+/// The backend runs in an AppContainer, where it can make no pipe of its own.
+/// The daemon creates the pipe, with an ACL for the user, `SYSTEM` and the
+/// container, and hands its first instance down: the instance's handle is in
+/// `SUPER_VOICE_BACKEND_PIPE_HANDLE`. This serves that instance, and makes
+/// the next one each time a client connects, so one instance always waits for
+/// the next client, as a listener's backlog would. The next instances join
+/// the daemon's pipe and keep its ACL. A backend that asked to be the first
+/// instance would be refused.
+#[cfg(windows)]
+async fn serve(pipe: &Path, app: Router) -> anyhow::Result<()> {
+    use std::os::windows::io::RawHandle;
+    use tokio::net::windows::named_pipe::NamedPipeServer;
+
+    let handle = backend_var(ENV_PIPE_HANDLE).context(
+        "SUPER_VOICE_BACKEND_PIPE_HANDLE must be set: on Windows the daemon creates \
+         the backend's pipe and hands it down",
+    )?;
+    let handle: usize = handle
+        .to_str()
+        .and_then(|h| h.parse().ok())
+        .with_context(|| {
+            format!(
+                "SUPER_VOICE_BACKEND_PIPE_HANDLE is not a handle: {}",
+                handle.to_string_lossy()
+            )
+        })?;
+    // SAFETY: the daemon handed this handle down for this process to serve,
+    // and nothing else here owns it.
+    let mut next = unsafe { NamedPipeServer::from_raw_handle(handle as RawHandle) }
+        .with_context(|| format!("serve the pipe {} the daemon handed down", pipe.display()))?;
+    log::info!("whisper backend serving /v1 on {}", pipe.display());
+
+    loop {
+        if let Err(e) = next.connect().await {
+            // A client that left before it was let in leaves the instance
+            // unusable. The next one is made before this one closes, so the
+            // pipe is never without one.
+            log::warn!("a client could not connect to {}: {e}", pipe.display());
+            next = next_pipe_instance(pipe)?;
+            continue;
+        }
+        let client = std::mem::replace(&mut next, next_pipe_instance(pipe)?);
+        spawn_connection(client, app.clone());
+    }
+}
+
+/// Make another instance of the daemon's pipe `pipe`, for the next client.
+/// Only this machine's clients may connect.
+#[cfg(windows)]
+fn next_pipe_instance(
+    pipe: &Path,
+) -> anyhow::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    tokio::net::windows::named_pipe::ServerOptions::new()
+        .reject_remote_clients(true)
+        .create(pipe)
+        .with_context(|| format!("make another instance of the pipe {}", pipe.display()))
+}
+
+/// Serve one connection's HTTP/1.1 requests with `app`.
+fn spawn_connection<S>(stream: S, app: Router)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let io = TokioIo::new(stream);
+        let svc = TowerToHyperService::new(app);
+        if let Err(e) = hyper::server::conn::http1::Builder::new()
+            .serve_connection(io, svc)
+            .await
+        {
+            log::debug!("connection ended: {e}");
+        }
+    });
 }
 
 /// Build the `/v1` router. Extracted from `main` so handlers can be exercised
