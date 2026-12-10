@@ -21,7 +21,8 @@ binary that runs the models through
 [candle](https://github.com/huggingface/candle) and answers
 `POST /v1/transcribe`.
 
-On Windows the binary needs the Microsoft Visual C++ Redistributable (x64).
+On Windows the C runtime is linked into the binary, so it needs nothing
+installed on Windows 10 or later.
 
 ## License
 
