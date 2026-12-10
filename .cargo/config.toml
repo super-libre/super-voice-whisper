@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Windows: link the C runtime into the binary, so the backend needs no Visual
+# C++ Redistributable installed. Windows 10 and later carry the rest of what it
+# imports. This applies to every build for Windows, `just` and the release
+# workflow alike. A RUSTFLAGS variable would replace it, so neither sets one.
+[target.x86_64-pc-windows-msvc]
+  rustflags = ["-C", "target-feature=+crt-static"]
