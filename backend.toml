@@ -143,6 +143,13 @@
   target = "x86_64-apple-darwin"
   accel  = "cpu"
 
+# Windows. CPU only: no GPU build for Windows yet. The archive holds
+# `super-voice-backend-whisper.exe`, which the daemon finds for the entrypoint.
+[[assets.subprocess]]
+  file   = "whisper-x86_64-pc-windows-msvc-cpu.tar.gz"
+  target = "x86_64-pc-windows-msvc"
+  accel  = "cpu"
+
 [[models]]
   name                   = "whisper-tiny"
   # Every model here takes the user's dictation context as `x-voice-prompt` and

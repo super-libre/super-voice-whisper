@@ -163,6 +163,17 @@ jobs:
               runner: macos-latest,
             }
 
+          # Windows, built natively with MSVC and plain cargo. CPU only: no GPU
+          # build for Windows yet.
+          - {
+              target: x86_64-pc-windows-msvc,
+              suffix: cpu,
+              features: "",
+              cuda_cap: "",
+              cuda_image: "",
+              runner: windows-latest,
+            }
+
     steps:
       - uses: actions/checkout@v6
 
@@ -188,15 +199,17 @@ jobs:
       # selected per-target via cross's image override. CPU/aarch64 use cross's
       # default images. CUDA_COMPUTE_CAP picks the compute capability candle
       # compiles kernels for — no GPU needed at build time. macOS builds use
-      # plain cargo against the runner's Xcode SDK.
+      # plain cargo against the runner's Xcode SDK, and Windows builds plain
+      # cargo against the runner's MSVC.
       - name: Build
+        shell: bash
         env:
           CUDA_COMPUTE_CAP: ${{ matrix.cuda_cap }}
         run: |
-          if [ "$RUNNER_OS" = macOS ]; then
-            build=cargo
-          else
+          if [ "$RUNNER_OS" = Linux ]; then
             build=cross
+          else
+            build=cargo
           fi
           if [ -n "${{ matrix.cuda_image }}" ]; then
             export CROSS_TARGET_X86_64_UNKNOWN_LINUX_GNU_IMAGE="${{ matrix.cuda_image }}"
@@ -204,10 +217,17 @@ jobs:
           "$build" build --release --locked --target ${{ matrix.target }} \
             --features "${{ matrix.features }}" --bin super-voice-backend-whisper
 
+      # A tarball on every platform, since the daemon unpacks only those. The
+      # Windows binary keeps its `.exe`, which the daemon looks for there.
       - name: Create tarball
+        shell: bash
         run: |
+          bin=super-voice-backend-whisper
+          if [ "$RUNNER_OS" = Windows ]; then
+            bin="$bin.exe"
+          fi
           tar -czf "whisper-${{ matrix.target }}-${{ matrix.suffix }}.tar.gz" \
-            -C "target/${{ matrix.target }}/release" super-voice-backend-whisper
+            -C "target/${{ matrix.target }}/release" "$bin"
           ls -lh whisper-*.tar.gz
 
       - uses: actions/upload-artifact@v7
