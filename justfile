@@ -2,6 +2,9 @@
 # Task runner for the standalone Whisper backend. Mirrors the recipe names used
 # by the main Super Voice repo (`just check`, etc.).
 
+# Windows has no `sh`: recipes run in cmd there.
+set windows-shell := ["cmd.exe", "/c"]
+
 # Default: build release
 default: build-release
 
@@ -17,10 +20,18 @@ build-release *args:
 # this directory can be installed with the daemon's Import-from-dir path. Cargo
 # already names the artifact that, and the release workflow tarballs it under the
 # same name, so a local install and a published one stage the same bytes under
-# the same name. Usage: just stage [--features cuda|metal]
+# the same name. On Windows the binary is `super-voice-backend-whisper.exe`,
+# which the daemon finds for the entrypoint. Usage: just stage [--features cuda|metal]
+[unix]
 stage *args: (build-release args)
     cp target/release/super-voice-backend-whisper super-voice-backend-whisper
     @echo "staged super-voice-backend-whisper — this directory is now installable with Import from dir"
+
+# See the Unix `stage` above.
+[windows]
+stage *args: (build-release args)
+    copy /Y target\release\super-voice-backend-whisper.exe super-voice-backend-whisper.exe
+    @echo staged super-voice-backend-whisper.exe. This directory is now installable with Import from dir.
 
 # Runs a clippy check — mirrors Super Voice's lint. There, `--all-features
 # --workspace` enables no CUDA (workspace crates have no cuda feature; the GPU
