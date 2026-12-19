@@ -12,117 +12,94 @@
   # selected model is named by it.
   source      = "github.com/jorge-menjivar/super-stt-whisper"
   name        = "Whisper"
-  version     = "0.3.0"
+  version     = "0.4.0"
   kind        = "subprocess"
   entrypoint  = "super-voice-backend-whisper"
-  contract    = "v2"
+  # v3: the daemon keeps a cache directory for the GPU kernels a first load
+  # builds, and reads the load's progress, so an older daemon neither rebuilds
+  # them on every load nor cuts a slow first load off.
+  contract    = "v3"
   license     = "GPL-3.0-only"
   description = "Local Whisper speech-to-text."
 
 [network]
   allowed_hosts = []
 
-# The CUDA builds run on the CPU too (candle picks the device at load), so they
-# list both: a model on one moves to the CPU without installing the CPU build.
-# The CPU build is for machines without CUDA, which the daemon gives it over a
-# CUDA build that would also run there.
+# One build per accelerator, each carrying Burn's CPU backend (`flex`) too: a
+# model on the GPU build moves to the CPU without installing the CPU build, so
+# the GPU builds list both. The CPU builds are for machines with no GPU the
+# backend can use, which the daemon gives them over a GPU build that would also
+# run there. CubeCL compiles every kernel at runtime for the device it finds,
+# so there is no compute-capability axis.
 [[assets.subprocess]]
   file   = "whisper-x86_64-unknown-linux-gnu-cpu.tar.gz"
   target = "x86_64-unknown-linux-gnu"
   accel  = "cpu"
 
 [[assets.subprocess]]
-  file       = "whisper-x86_64-unknown-linux-gnu-cuda12-sm75.tar.gz"
+  file       = "whisper-x86_64-unknown-linux-gnu-cuda12.tar.gz"
   target     = "x86_64-unknown-linux-gnu"
   accel      = ["cuda", "cpu"]
   cuda_major = 12
-  cuda_sm    = 75
+  # No `cuda_sm`: the kernels are compiled on the host by NVRTC, so this build
+  # matches any compute capability, which is what omitting it declares.
 
 [[assets.subprocess]]
-  file       = "whisper-x86_64-unknown-linux-gnu-cuda12-sm80.tar.gz"
-  target     = "x86_64-unknown-linux-gnu"
-  accel      = ["cuda", "cpu"]
-  cuda_major = 12
-  cuda_sm    = 80
-
-[[assets.subprocess]]
-  file       = "whisper-x86_64-unknown-linux-gnu-cuda12-sm86.tar.gz"
-  target     = "x86_64-unknown-linux-gnu"
-  accel      = ["cuda", "cpu"]
-  cuda_major = 12
-  cuda_sm    = 86
-
-[[assets.subprocess]]
-  file       = "whisper-x86_64-unknown-linux-gnu-cuda12-sm89.tar.gz"
-  target     = "x86_64-unknown-linux-gnu"
-  accel      = ["cuda", "cpu"]
-  cuda_major = 12
-  cuda_sm    = 89
-
-[[assets.subprocess]]
-  file       = "whisper-x86_64-unknown-linux-gnu-cuda12-sm90.tar.gz"
-  target     = "x86_64-unknown-linux-gnu"
-  accel      = ["cuda", "cpu"]
-  cuda_major = 12
-  cuda_sm    = 90
-
-[[assets.subprocess]]
-  file       = "whisper-x86_64-unknown-linux-gnu-cuda13-sm75.tar.gz"
+  file       = "whisper-x86_64-unknown-linux-gnu-cuda13.tar.gz"
   target     = "x86_64-unknown-linux-gnu"
   accel      = ["cuda", "cpu"]
   cuda_major = 13
-  cuda_sm    = 75
 
+# AMD. The kernels are compiled at runtime here too, so this list is not the
+# set of architectures the binary carries code for: it is the set the backend
+# is claimed to work on, which the schema requires to be explicit. The same
+# list as the Qwen ASR backend's, built on the same Burn. A card outside it
+# gets the Vulkan build.
 [[assets.subprocess]]
-  file       = "whisper-x86_64-unknown-linux-gnu-cuda13-sm80.tar.gz"
-  target     = "x86_64-unknown-linux-gnu"
-  accel      = ["cuda", "cpu"]
-  cuda_major = 13
-  cuda_sm    = 80
+  file   = "whisper-x86_64-unknown-linux-gnu-rocm.tar.gz"
+  target = "x86_64-unknown-linux-gnu"
+  accel  = ["rocm", "cpu"]
+  gfx    = [
+    "gfx908",
+    "gfx90a",
+    "gfx942",
+    "gfx1013",
+    "gfx1030",
+    "gfx1100",
+    "gfx1101",
+    "gfx1102",
+    "gfx1150",
+    "gfx1151",
+    "gfx1152",
+    "gfx1200",
+    "gfx1201",
+  ]
 
+# The vendor-neutral GPU path: Intel, an AMD card on the Mesa driver, an NVIDIA
+# card without CUDA installed. Ranked below the native backends by the daemon,
+# but it is the only GPU some hosts have. The 1.2 floor matches the other Burn
+# backends': CubeCL's reductions reach for subgroup operations that are core
+# from 1.2.
 [[assets.subprocess]]
-  file       = "whisper-x86_64-unknown-linux-gnu-cuda13-sm86.tar.gz"
+  file       = "whisper-x86_64-unknown-linux-gnu-vulkan.tar.gz"
   target     = "x86_64-unknown-linux-gnu"
-  accel      = ["cuda", "cpu"]
-  cuda_major = 13
-  cuda_sm    = 86
-
-[[assets.subprocess]]
-  file       = "whisper-x86_64-unknown-linux-gnu-cuda13-sm89.tar.gz"
-  target     = "x86_64-unknown-linux-gnu"
-  accel      = ["cuda", "cpu"]
-  cuda_major = 13
-  cuda_sm    = 89
-
-[[assets.subprocess]]
-  file       = "whisper-x86_64-unknown-linux-gnu-cuda13-sm90.tar.gz"
-  target     = "x86_64-unknown-linux-gnu"
-  accel      = ["cuda", "cpu"]
-  cuda_major = 13
-  cuda_sm    = 90
-
-[[assets.subprocess]]
-  file       = "whisper-x86_64-unknown-linux-gnu-cuda13-sm100.tar.gz"
-  target     = "x86_64-unknown-linux-gnu"
-  accel      = ["cuda", "cpu"]
-  cuda_major = 13
-  cuda_sm    = 100
-
-[[assets.subprocess]]
-  file       = "whisper-x86_64-unknown-linux-gnu-cuda13-sm120.tar.gz"
-  target     = "x86_64-unknown-linux-gnu"
-  accel      = ["cuda", "cpu"]
-  cuda_major = 13
-  cuda_sm    = 120
+  accel      = ["vulkan", "cpu"]
+  vulkan_api = "1.2"
 
 [[assets.subprocess]]
   file   = "whisper-aarch64-unknown-linux-gnu-cpu.tar.gz"
   target = "aarch64-unknown-linux-gnu"
   accel  = "cpu"
 
+[[assets.subprocess]]
+  file       = "whisper-aarch64-unknown-linux-gnu-vulkan.tar.gz"
+  target     = "aarch64-unknown-linux-gnu"
+  accel      = ["vulkan", "cpu"]
+  vulkan_api = "1.2"
+
 # macOS. Metal is the GPU path on every Mac, Apple Silicon or an Intel one's
-# AMD or Intel GPU. Like the CUDA builds, the Metal ones run on the CPU too, so
-# they list both; the CPU builds are for a Mac the daemon finds no Metal on.
+# AMD or Intel GPU, with the kernels compiled at runtime to the Metal Shading
+# Language. The CPU builds are for a Mac the daemon finds no Metal on.
 [[assets.subprocess]]
   file   = "whisper-aarch64-apple-darwin-metal.tar.gz"
   target = "aarch64-apple-darwin"
@@ -150,6 +127,9 @@
   target = "x86_64-pc-windows-msvc"
   accel  = "cpu"
 
+# Every file is OpenAI's, pinned to the revision of its repository it was
+# checked at and to its sha256, so an edit upstream cannot change what a
+# version of this backend downloads.
 [[models]]
   name                   = "whisper-tiny"
   # Every model here takes the user's dictation context as `x-voice-prompt` and
@@ -262,14 +242,21 @@
     "su",
     "yue"
   ]
-  supported_devices      = ["cpu", "cuda"]
+  supported_devices      = ["cpu", "gpu"]
   estimated_vram_bytes   = 1073741824
   processing_interval_ms = 1000
   files                  = [
-    { url = "https://huggingface.co/openai/whisper-tiny/resolve/main/config.json", destination = "models/whisper-tiny/config.json" },
-    { url = "https://huggingface.co/openai/whisper-tiny/resolve/main/tokenizer.json", destination = "models/whisper-tiny/tokenizer.json" },
-    { url = "https://huggingface.co/openai/whisper-tiny/resolve/main/model.safetensors", destination = "models/whisper-tiny/model.safetensors" },
+    { url = "https://huggingface.co/openai/whisper-tiny/resolve/169d4a4341b33bc18d8881c4b69c2e104e1cc0af/config.json", destination = "models/whisper-tiny/config.json", sha256 = "ffdccec4f3211f4c63310f2b7098f309fe70f3952cedc5e4d11e43f5b2379b98" },
+    { url = "https://huggingface.co/openai/whisper-tiny/resolve/169d4a4341b33bc18d8881c4b69c2e104e1cc0af/tokenizer.json", destination = "models/whisper-tiny/tokenizer.json", sha256 = "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566" },
+    { url = "https://huggingface.co/openai/whisper-tiny/resolve/169d4a4341b33bc18d8881c4b69c2e104e1cc0af/model.safetensors", destination = "models/whisper-tiny/model.safetensors", sha256 = "7ebd0e69e78190ffe1438491fa05cc1f5c1aa3a4c4db3bc1723adbb551ea2395" },
   ]
+
+  # Per-word confidence (contract-draft.md): `words` with each word's
+  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
+  # `options.words = "alternatives"` the other likeliest first tokens that
+  # begin a word. No calibration curve is measured yet.
+  [models.word_confidence]
+    reports = "alternatives"
 
 [[models]]
   name                   = "whisper-tiny.en"
@@ -279,14 +266,21 @@
   multilingual           = false
   primary_language       = "en"
   supported_languages    = ["en"]
-  supported_devices      = ["cpu", "cuda"]
+  supported_devices      = ["cpu", "gpu"]
   estimated_vram_bytes   = 1073741824
   processing_interval_ms = 1000
   files                  = [
-    { url = "https://huggingface.co/openai/whisper-tiny.en/resolve/main/config.json", destination = "models/whisper-tiny.en/config.json" },
-    { url = "https://huggingface.co/openai/whisper-tiny.en/resolve/main/tokenizer.json", destination = "models/whisper-tiny.en/tokenizer.json" },
-    { url = "https://huggingface.co/openai/whisper-tiny.en/resolve/main/model.safetensors", destination = "models/whisper-tiny.en/model.safetensors" },
+    { url = "https://huggingface.co/openai/whisper-tiny.en/resolve/87c7102498dcde7456f24cfd30239ca606ed9063/config.json", destination = "models/whisper-tiny.en/config.json", sha256 = "b5366317df280f79e6cc366f259f379674f81a8721d458acf2e00680ccb10b1d" },
+    { url = "https://huggingface.co/openai/whisper-tiny.en/resolve/87c7102498dcde7456f24cfd30239ca606ed9063/tokenizer.json", destination = "models/whisper-tiny.en/tokenizer.json", sha256 = "5eb60cec1e77aeeb6869a2bb5a8e01a84c3fe5d072d75369343021fe6f5310d0" },
+    { url = "https://huggingface.co/openai/whisper-tiny.en/resolve/87c7102498dcde7456f24cfd30239ca606ed9063/model.safetensors", destination = "models/whisper-tiny.en/model.safetensors", sha256 = "db59695928ded6043adaef491a53ef4e12da9611184d77c53baa691a60b958ad" },
   ]
+
+  # Per-word confidence (contract-draft.md): `words` with each word's
+  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
+  # `options.words = "alternatives"` the other likeliest first tokens that
+  # begin a word. No calibration curve is measured yet.
+  [models.word_confidence]
+    reports = "alternatives"
 
 [[models]]
   name                   = "whisper-base"
@@ -397,14 +391,21 @@
     "su",
     "yue"
   ]
-  supported_devices      = ["cpu", "cuda"]
+  supported_devices      = ["cpu", "gpu"]
   estimated_vram_bytes   = 1073741824
   processing_interval_ms = 1500
   files                  = [
-    { url = "https://huggingface.co/openai/whisper-base/resolve/main/config.json", destination = "models/whisper-base/config.json" },
-    { url = "https://huggingface.co/openai/whisper-base/resolve/main/tokenizer.json", destination = "models/whisper-base/tokenizer.json" },
-    { url = "https://huggingface.co/openai/whisper-base/resolve/main/model.safetensors", destination = "models/whisper-base/model.safetensors" },
+    { url = "https://huggingface.co/openai/whisper-base/resolve/e37978b90ca9030d5170a5c07aadb050351a65bb/config.json", destination = "models/whisper-base/config.json", sha256 = "a153c53883a6799b6f056b4a8d1a515c9926d03994682ba88a7616618d7da0c1" },
+    { url = "https://huggingface.co/openai/whisper-base/resolve/e37978b90ca9030d5170a5c07aadb050351a65bb/tokenizer.json", destination = "models/whisper-base/tokenizer.json", sha256 = "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566" },
+    { url = "https://huggingface.co/openai/whisper-base/resolve/e37978b90ca9030d5170a5c07aadb050351a65bb/model.safetensors", destination = "models/whisper-base/model.safetensors", sha256 = "07cadb9f25677c8d50df603e66a98fbd842cce45047139baeb16e6219a1e807b" },
   ]
+
+  # Per-word confidence (contract-draft.md): `words` with each word's
+  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
+  # `options.words = "alternatives"` the other likeliest first tokens that
+  # begin a word. No calibration curve is measured yet.
+  [models.word_confidence]
+    reports = "alternatives"
 
 [[models]]
   name                   = "whisper-base.en"
@@ -414,14 +415,21 @@
   multilingual           = false
   primary_language       = "en"
   supported_languages    = ["en"]
-  supported_devices      = ["cpu", "cuda"]
+  supported_devices      = ["cpu", "gpu"]
   estimated_vram_bytes   = 1073741824
   processing_interval_ms = 1500
   files                  = [
-    { url = "https://huggingface.co/openai/whisper-base.en/resolve/main/config.json", destination = "models/whisper-base.en/config.json" },
-    { url = "https://huggingface.co/openai/whisper-base.en/resolve/main/tokenizer.json", destination = "models/whisper-base.en/tokenizer.json" },
-    { url = "https://huggingface.co/openai/whisper-base.en/resolve/main/model.safetensors", destination = "models/whisper-base.en/model.safetensors" },
+    { url = "https://huggingface.co/openai/whisper-base.en/resolve/911407f4214e0e1d82085af863093ec0b66f9cd6/config.json", destination = "models/whisper-base.en/config.json", sha256 = "160c1df40a60d4ef5a6014d536fd845c33aabfd1f318458ac7f87cfe91ebbe76" },
+    { url = "https://huggingface.co/openai/whisper-base.en/resolve/911407f4214e0e1d82085af863093ec0b66f9cd6/tokenizer.json", destination = "models/whisper-base.en/tokenizer.json", sha256 = "5eb60cec1e77aeeb6869a2bb5a8e01a84c3fe5d072d75369343021fe6f5310d0" },
+    { url = "https://huggingface.co/openai/whisper-base.en/resolve/911407f4214e0e1d82085af863093ec0b66f9cd6/model.safetensors", destination = "models/whisper-base.en/model.safetensors", sha256 = "d4dd5542fd6a1d35639e21384238f3bfe6c557c849d392b5905d33ee29e71db5" },
   ]
+
+  # Per-word confidence (contract-draft.md): `words` with each word's
+  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
+  # `options.words = "alternatives"` the other likeliest first tokens that
+  # begin a word. No calibration curve is measured yet.
+  [models.word_confidence]
+    reports = "alternatives"
 
 [[models]]
   name                   = "whisper-small"
@@ -532,14 +540,21 @@
     "su",
     "yue"
   ]
-  supported_devices      = ["cpu", "cuda"]
+  supported_devices      = ["cpu", "gpu"]
   estimated_vram_bytes   = 2147483648
   processing_interval_ms = 2000
   files                  = [
-    { url = "https://huggingface.co/openai/whisper-small/resolve/main/config.json", destination = "models/whisper-small/config.json" },
-    { url = "https://huggingface.co/openai/whisper-small/resolve/main/tokenizer.json", destination = "models/whisper-small/tokenizer.json" },
-    { url = "https://huggingface.co/openai/whisper-small/resolve/main/model.safetensors", destination = "models/whisper-small/model.safetensors" },
+    { url = "https://huggingface.co/openai/whisper-small/resolve/973afd24965f72e36ca33b3055d56a652f456b4d/config.json", destination = "models/whisper-small/config.json", sha256 = "e6a2b489da1b5aed65a8eb8d1e7466fa867ad5643a8bc138ba708bd56b2875c4" },
+    { url = "https://huggingface.co/openai/whisper-small/resolve/973afd24965f72e36ca33b3055d56a652f456b4d/tokenizer.json", destination = "models/whisper-small/tokenizer.json", sha256 = "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566" },
+    { url = "https://huggingface.co/openai/whisper-small/resolve/973afd24965f72e36ca33b3055d56a652f456b4d/model.safetensors", destination = "models/whisper-small/model.safetensors", sha256 = "1d7734884874f1a1513ed9aa760a4f8e97aaa02fd6d93a3a85d27b2ae9ca596b" },
   ]
+
+  # Per-word confidence (contract-draft.md): `words` with each word's
+  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
+  # `options.words = "alternatives"` the other likeliest first tokens that
+  # begin a word. No calibration curve is measured yet.
+  [models.word_confidence]
+    reports = "alternatives"
 
 [[models]]
   name                   = "whisper-small.en"
@@ -549,14 +564,21 @@
   multilingual           = false
   primary_language       = "en"
   supported_languages    = ["en"]
-  supported_devices      = ["cpu", "cuda"]
+  supported_devices      = ["cpu", "gpu"]
   estimated_vram_bytes   = 2147483648
   processing_interval_ms = 2000
   files                  = [
-    { url = "https://huggingface.co/openai/whisper-small.en/resolve/main/config.json", destination = "models/whisper-small.en/config.json" },
-    { url = "https://huggingface.co/openai/whisper-small.en/resolve/main/tokenizer.json", destination = "models/whisper-small.en/tokenizer.json" },
-    { url = "https://huggingface.co/openai/whisper-small.en/resolve/main/model.safetensors", destination = "models/whisper-small.en/model.safetensors" },
+    { url = "https://huggingface.co/openai/whisper-small.en/resolve/e8727524f962ee844a7319d92be39ac1bd25655a/config.json", destination = "models/whisper-small.en/config.json", sha256 = "3441094addfb2a31ef62ea117e95bd6e437bbad8e93d3697fe420a4a6d3603a5" },
+    { url = "https://huggingface.co/openai/whisper-small.en/resolve/e8727524f962ee844a7319d92be39ac1bd25655a/tokenizer.json", destination = "models/whisper-small.en/tokenizer.json", sha256 = "5eb60cec1e77aeeb6869a2bb5a8e01a84c3fe5d072d75369343021fe6f5310d0" },
+    { url = "https://huggingface.co/openai/whisper-small.en/resolve/e8727524f962ee844a7319d92be39ac1bd25655a/model.safetensors", destination = "models/whisper-small.en/model.safetensors", sha256 = "6014ac49b506df900f66f4aca6b0801eed7245594ace97bcaf73e0ae5b863066" },
   ]
+
+  # Per-word confidence (contract-draft.md): `words` with each word's
+  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
+  # `options.words = "alternatives"` the other likeliest first tokens that
+  # begin a word. No calibration curve is measured yet.
+  [models.word_confidence]
+    reports = "alternatives"
 
 [[models]]
   name                   = "whisper-medium"
@@ -667,14 +689,21 @@
     "su",
     "yue"
   ]
-  supported_devices      = ["cpu", "cuda"]
+  supported_devices      = ["cpu", "gpu"]
   estimated_vram_bytes   = 5368709120
   processing_interval_ms = 2000
   files                  = [
-    { url = "https://huggingface.co/openai/whisper-medium/resolve/main/config.json", destination = "models/whisper-medium/config.json" },
-    { url = "https://huggingface.co/openai/whisper-medium/resolve/main/tokenizer.json", destination = "models/whisper-medium/tokenizer.json" },
-    { url = "https://huggingface.co/openai/whisper-medium/resolve/main/model.safetensors", destination = "models/whisper-medium/model.safetensors" },
+    { url = "https://huggingface.co/openai/whisper-medium/resolve/abdf7c39ab9d0397620ccaea8974cc764cd0953e/config.json", destination = "models/whisper-medium/config.json", sha256 = "18706810eb740d1dc54d1db181358d5f8578600d0f449e51dfd4798c0223a1f5" },
+    { url = "https://huggingface.co/openai/whisper-medium/resolve/abdf7c39ab9d0397620ccaea8974cc764cd0953e/tokenizer.json", destination = "models/whisper-medium/tokenizer.json", sha256 = "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566" },
+    { url = "https://huggingface.co/openai/whisper-medium/resolve/abdf7c39ab9d0397620ccaea8974cc764cd0953e/model.safetensors", destination = "models/whisper-medium/model.safetensors", sha256 = "62f73550fa6db24b0c6f6c5962bd0dae80fa644e93cde9cd9c3792971b47fd28" },
   ]
+
+  # Per-word confidence (contract-draft.md): `words` with each word's
+  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
+  # `options.words = "alternatives"` the other likeliest first tokens that
+  # begin a word. No calibration curve is measured yet.
+  [models.word_confidence]
+    reports = "alternatives"
 
 [[models]]
   name                   = "whisper-medium.en"
@@ -684,14 +713,21 @@
   multilingual           = false
   primary_language       = "en"
   supported_languages    = ["en"]
-  supported_devices      = ["cpu", "cuda"]
+  supported_devices      = ["cpu", "gpu"]
   estimated_vram_bytes   = 5368709120
   processing_interval_ms = 2000
   files                  = [
-    { url = "https://huggingface.co/openai/whisper-medium.en/resolve/main/config.json", destination = "models/whisper-medium.en/config.json" },
-    { url = "https://huggingface.co/openai/whisper-medium.en/resolve/main/tokenizer.json", destination = "models/whisper-medium.en/tokenizer.json" },
-    { url = "https://huggingface.co/openai/whisper-medium.en/resolve/main/model.safetensors", destination = "models/whisper-medium.en/model.safetensors" },
+    { url = "https://huggingface.co/openai/whisper-medium.en/resolve/2e98eb6279edf5095af0c8dedb36bdec0acd172b/config.json", destination = "models/whisper-medium.en/config.json", sha256 = "4601bc6340054a7573f10765e785177bab1545d9c83c4f238f7d72fc08b07add" },
+    { url = "https://huggingface.co/openai/whisper-medium.en/resolve/2e98eb6279edf5095af0c8dedb36bdec0acd172b/tokenizer.json", destination = "models/whisper-medium.en/tokenizer.json", sha256 = "5eb60cec1e77aeeb6869a2bb5a8e01a84c3fe5d072d75369343021fe6f5310d0" },
+    { url = "https://huggingface.co/openai/whisper-medium.en/resolve/2e98eb6279edf5095af0c8dedb36bdec0acd172b/model.safetensors", destination = "models/whisper-medium.en/model.safetensors", sha256 = "8f731340f569588236c21f794c33e83b7cc5a297511d2bdc30117ea969004311" },
   ]
+
+  # Per-word confidence (contract-draft.md): `words` with each word's
+  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
+  # `options.words = "alternatives"` the other likeliest first tokens that
+  # begin a word. No calibration curve is measured yet.
+  [models.word_confidence]
+    reports = "alternatives"
 
 [[models]]
   name                   = "whisper-large"
@@ -802,11 +838,145 @@
     "su",
     "yue"
   ]
-  supported_devices      = ["cpu", "cuda"]
+  supported_devices      = ["cpu", "gpu"]
   estimated_vram_bytes   = 10737418240
   processing_interval_ms = 5000
   files                  = [
-    { url = "https://huggingface.co/openai/whisper-large/resolve/main/config.json", destination = "models/whisper-large/config.json" },
-    { url = "https://huggingface.co/openai/whisper-large/resolve/main/tokenizer.json", destination = "models/whisper-large/tokenizer.json" },
-    { url = "https://huggingface.co/openai/whisper-large/resolve/main/model.safetensors", destination = "models/whisper-large/model.safetensors" },
+    { url = "https://huggingface.co/openai/whisper-large/resolve/4ef9b41f0d4fe232daafdb5f76bb1dd8b23e01d7/config.json", destination = "models/whisper-large/config.json", sha256 = "7ba51d4053353de552297946df1692c1179a1fffd2ebf40c8a1f608fd2b9e97a" },
+    { url = "https://huggingface.co/openai/whisper-large/resolve/4ef9b41f0d4fe232daafdb5f76bb1dd8b23e01d7/tokenizer.json", destination = "models/whisper-large/tokenizer.json", sha256 = "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566" },
+    { url = "https://huggingface.co/openai/whisper-large/resolve/4ef9b41f0d4fe232daafdb5f76bb1dd8b23e01d7/model.safetensors", destination = "models/whisper-large/model.safetensors", sha256 = "27d753181b54178da228555dbc57fe639f6624ca470d83d35e500b22df0ab7e6" },
   ]
+
+  # Per-word confidence (contract-draft.md): `words` with each word's
+  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
+  # `options.words = "alternatives"` the other likeliest first tokens that
+  # begin a word. No calibration curve is measured yet.
+  [models.word_confidence]
+    reports = "alternatives"
+
+[[models]]
+  name                   = "whisper-large-v3-turbo"
+  accepts_context        = true
+  provider               = "local_whisper"
+  force_preview_support  = true
+  multilingual           = true
+  primary_language       = "en"
+  supported_languages    = [
+    "en",
+    "zh",
+    "de",
+    "es",
+    "ru",
+    "ko",
+    "fr",
+    "ja",
+    "pt",
+    "tr",
+    "pl",
+    "ca",
+    "nl",
+    "ar",
+    "sv",
+    "it",
+    "id",
+    "hi",
+    "fi",
+    "vi",
+    "he",
+    "uk",
+    "el",
+    "ms",
+    "cs",
+    "ro",
+    "da",
+    "hu",
+    "ta",
+    "no",
+    "th",
+    "ur",
+    "hr",
+    "bg",
+    "lt",
+    "la",
+    "mi",
+    "ml",
+    "cy",
+    "sk",
+    "te",
+    "fa",
+    "lv",
+    "bn",
+    "sr",
+    "az",
+    "sl",
+    "kn",
+    "et",
+    "mk",
+    "br",
+    "eu",
+    "is",
+    "hy",
+    "ne",
+    "mn",
+    "bs",
+    "kk",
+    "sq",
+    "sw",
+    "gl",
+    "mr",
+    "pa",
+    "si",
+    "km",
+    "sn",
+    "yo",
+    "so",
+    "af",
+    "oc",
+    "ka",
+    "be",
+    "tg",
+    "sd",
+    "gu",
+    "am",
+    "yi",
+    "lo",
+    "uz",
+    "fo",
+    "ht",
+    "ps",
+    "tk",
+    "nn",
+    "mt",
+    "sa",
+    "lb",
+    "my",
+    "bo",
+    "tl",
+    "mg",
+    "as",
+    "tt",
+    "haw",
+    "ln",
+    "ha",
+    "ba",
+    "jw",
+    "su",
+    "yue"
+  ]
+  supported_devices      = ["cpu", "gpu"]
+  estimated_vram_bytes   = 3221225472
+  processing_interval_ms = 2000
+  files                  = [
+    { url = "https://huggingface.co/openai/whisper-large-v3-turbo/resolve/41f01f3fe87f28c78e2fbf8b568835947dd65ed9/config.json", destination = "models/whisper-large-v3-turbo/config.json", sha256 = "c5b526b3e3cd64cd8940dabb45e8ba726629e22d8ed389c29b552f9140daf04a" },
+    # Its suppressed tokens are only in the generation config.
+    { url = "https://huggingface.co/openai/whisper-large-v3-turbo/resolve/41f01f3fe87f28c78e2fbf8b568835947dd65ed9/generation_config.json", destination = "models/whisper-large-v3-turbo/generation_config.json", sha256 = "cce11bfe3aaa6ae9e072ea2637caaec8795e68d9b67e655a5af16ee509681a4c" },
+    { url = "https://huggingface.co/openai/whisper-large-v3-turbo/resolve/41f01f3fe87f28c78e2fbf8b568835947dd65ed9/tokenizer.json", destination = "models/whisper-large-v3-turbo/tokenizer.json", sha256 = "297b13372ac43916285644fb9687add3cc62ee2a1adb60da3dc25cc94c1871fd" },
+    { url = "https://huggingface.co/openai/whisper-large-v3-turbo/resolve/41f01f3fe87f28c78e2fbf8b568835947dd65ed9/model.safetensors", destination = "models/whisper-large-v3-turbo/model.safetensors", sha256 = "542566a422ae4f3fd23f1ba11add198fca01bbf82e66e6a2857b3f608b1eb9d1" },
+  ]
+
+  # Per-word confidence (contract-draft.md): `words` with each word's
+  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
+  # `options.words = "alternatives"` the other likeliest first tokens that
+  # begin a word. No calibration curve is measured yet.
+  [models.word_confidence]
+    reports = "alternatives"

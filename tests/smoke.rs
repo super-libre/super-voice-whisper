@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use hound::WavReader;
 use reqwest::blocking::Client;
-use super_voice_backend_whisper::inference::WhisperEngine;
+use super_voice_backend_whisper::inference::{WhisperEngine, WordsWanted};
 
 fn cache_dir() -> PathBuf {
     dirs::cache_dir()
@@ -74,8 +74,9 @@ fn transcribes_tiny() {
     let mut engine =
         WhisperEngine::load(&dir, model_name(&dir), /* force_cpu */ true).expect("load");
     let text = engine
-        .transcribe(&audio, 16000, None, "")
-        .expect("transcribe");
+        .transcribe(&audio, 16000, None, "", WordsWanted::None)
+        .expect("transcribe")
+        .text;
     eprintln!("tiny: {text:?}");
     let lower = text.to_lowercase();
     assert!(!text.trim().is_empty(), "tiny produced empty output");
@@ -97,8 +98,9 @@ fn transcribes_tiny_en() {
         WhisperEngine::load(&dir, model_name(&dir), /* force_cpu */ true).expect("load");
     assert!(engine.is_english_only(), ".en model should be english_only");
     let text = engine
-        .transcribe(&audio, 16000, None, "")
-        .expect("transcribe");
+        .transcribe(&audio, 16000, None, "", WordsWanted::None)
+        .expect("transcribe")
+        .text;
     eprintln!("tiny.en: {text:?}");
     let lower = text.to_lowercase();
     assert!(!text.trim().is_empty(), "tiny.en produced empty output");
@@ -142,8 +144,9 @@ fn the_context_does_not_leak_into_the_transcript() {
         WhisperEngine::load(&dir, model_name(&dir), /* force_cpu */ true).expect("load");
     let context = "Kennedy, Americans. A speech to the nation.";
     let text = engine
-        .transcribe(&audio, 16000, Some("en"), context)
-        .expect("transcribe");
+        .transcribe(&audio, 16000, Some("en"), context, WordsWanted::None)
+        .expect("transcribe")
+        .text;
     eprintln!("tiny with context: {text:?}");
     let lower = text.to_lowercase();
     assert!(

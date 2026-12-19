@@ -18,6 +18,8 @@
 //!
 //! The terms come first because they are the half Whisper can use most
 //! directly, and [`fit`] keeps the start of a context too long for the budget.
+//! It cuts such a context after its last full sentence: Whisper finishes a
+//! sentence its prompt leaves open, and those words would open the transcript.
 
 use anyhow::{Result, anyhow};
 use axum::http::HeaderMap;
@@ -80,9 +82,14 @@ pub fn fold(prompt: Option<&str>, terms: &[String]) -> String {
 }
 
 /// `context`, trimmed, and cut to about `max_tokens` tokens if it runs longer:
-/// the start of it is kept, which [`fold`] fills with the terms, and the cut
-/// goes back to the last whitespace before the limit, so that a term or a word
-/// is kept whole or not at all.
+/// the start of it is kept, which [`fold`] fills with the terms. The cut goes
+/// back to the end of the last full sentence before the limit (see
+/// [`last_sentence`]), and where none ends there, to the last whitespace, so
+/// that a term or a word is kept whole or not at all.
+///
+/// A prompt cut mid-sentence makes Whisper finish that sentence before it
+/// transcribes the audio: whisper-tiny began a transcript with "kernel cache.",
+/// the words that followed the cut in its context.
 ///
 /// About, because the caller tokenizes the kept text again with the leading
 /// space Whisper's prompts carry; it truncates to the limit after that.
@@ -98,7 +105,7 @@ pub fn fit<'a>(tokenizer: &Tokenizer, context: &'a str, max_tokens: usize) -> Re
     let Some(&(first_dropped, _)) = offsets.get(max_tokens) else {
         return Ok(context);
     };
-    let kept = cut_before(context, first_dropped);
+    let kept = last_sentence(cut_before(context, first_dropped));
     log::info!(
         "the dictation context is {} tokens, over the {max_tokens} Whisper is prompted with; \
          keeping its first {} of {} characters",
@@ -124,6 +131,28 @@ fn cut_before(text: &str, end: usize) -> &str {
         _ => head,
     };
     head.trim_end()
+}
+
+/// `text` up to the end of its last full sentence: through a `.`, `?` or `!`
+/// that whitespace or the end of `text` follows, or a `。`, `？` or `！`, or up to
+/// a line break. All of `text` when no sentence ends in it.
+fn last_sentence(text: &str) -> &str {
+    let mut end = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let followed_by_space = chars.peek().is_none_or(|&(_, next)| next.is_whitespace());
+        let ends = match c {
+            '\n' => Some(at),
+            '.' | '?' | '!' => followed_by_space.then_some(at + 1),
+            '\u{3002}' | '\u{ff1f}' | '\u{ff01}' => Some(at + c.len_utf8()),
+            _ => None,
+        };
+        end = ends.or(end);
+    }
+    match end.map(|end| text[..end].trim_end()) {
+        Some(head) if !head.is_empty() => head,
+        _ => text,
+    }
 }
 
 #[cfg(test)]
@@ -207,5 +236,36 @@ mod tests {
         );
         // A cut inside a multi-byte character moves back to its start.
         assert_eq!(cut_before("\u{4f60}\u{597d}", 4), "\u{4f60}");
+    }
+
+    #[test]
+    fn a_cut_goes_back_to_the_last_full_sentence() {
+        let text = "Burn, Qwen. A note. Is it ready? Yes! The kernel cache and the";
+        assert_eq!(last_sentence(text), "Burn, Qwen. A note. Is it ready? Yes!");
+        // A line break ends a sentence too, and the break is not kept.
+        assert_eq!(last_sentence("Notes\nThe kernel cache and"), "Notes");
+        // A text that ends a sentence is kept whole.
+        assert_eq!(
+            last_sentence("A note. Another one."),
+            "A note. Another one."
+        );
+        // A period inside a word, as in a version or a file name, ends nothing.
+        assert_eq!(
+            last_sentence("Burn 0.23 and main.rs then"),
+            "Burn 0.23 and main.rs then"
+        );
+        // Chinese and Japanese end a sentence with no space after it.
+        assert_eq!(
+            last_sentence("\u{4f60}\u{597d}\u{3002}\u{4e16}\u{754c}"),
+            "\u{4f60}\u{597d}\u{3002}"
+        );
+    }
+
+    /// With no sentence end before the limit, the cut stays at a word.
+    #[test]
+    fn a_cut_with_no_sentence_end_keeps_whole_words() {
+        let text = "Siobhan, Niamh, Qwen and the";
+        assert_eq!(last_sentence(cut_before(text, 12)), "Siobhan,");
+        assert_eq!(last_sentence("\nNotes"), "\nNotes");
     }
 }

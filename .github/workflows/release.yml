@@ -14,163 +14,129 @@ env:
 jobs:
   build:
     name: Build ${{ matrix.target }} ${{ matrix.suffix }}
-    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # CPU (x86_64)
+          # One build per (target, accelerator). CubeCL compiles kernels at
+          # runtime, so there is no compute-capability axis: what used to be
+          # twelve CUDA builds is two, one per CUDA major version.
+          #
+          # `features` is passed with `--no-default-features`, so each build
+          # carries its own accelerator and not the default `vulkan` too. Every
+          # GPU feature also turns on `cpu` (Burn's `flex`), which runs the
+          # dense model when the load asks for the CPU or no GPU comes up.
+
+          # CPU (x86_64) — Burn's pure-Rust `flex` backend, which runs
+          # anywhere. Fine for tiny to small; expect the large models to be
+          # slow.
           - {
               target: x86_64-unknown-linux-gnu,
               suffix: cpu,
-              features: "",
-              cuda_cap: "",
-              cuda_image: "",
+              features: cpu,
+              image: "",
+              runner: ubuntu-latest,
             }
 
-          # CUDA 12 — sm75..sm90. cuda_cap → CUDA_COMPUTE_CAP; built inside the
-          # nvidia/cuda devel image (carries nvcc) via cross's image override.
+          # CUDA. Built inside the nvidia/cuda devel image (carries nvcc and
+          # the headers `cubecl-hip-sys`'s CUDA counterpart reads the version
+          # from) via cross's image override. One build per CUDA major
+          # version, with no compute-capability axis: CubeCL compiles the
+          # kernels on the host that runs them, which replaces candle's
+          # thirteen per-SM builds.
           - {
               target: x86_64-unknown-linux-gnu,
-              suffix: cuda12-sm75,
+              suffix: cuda12,
               features: cuda,
-              cuda_cap: "75",
-              cuda_image: "nvidia/cuda:12.9.1-cudnn-devel-ubuntu22.04",
+              image: "nvidia/cuda:12.9.1-cudnn-devel-ubuntu22.04",
+              runner: ubuntu-latest,
             }
           - {
               target: x86_64-unknown-linux-gnu,
-              suffix: cuda12-sm80,
+              suffix: cuda13,
               features: cuda,
-              cuda_cap: "80",
-              cuda_image: "nvidia/cuda:12.9.1-cudnn-devel-ubuntu22.04",
-            }
-          - {
-              target: x86_64-unknown-linux-gnu,
-              suffix: cuda12-sm86,
-              features: cuda,
-              cuda_cap: "86",
-              cuda_image: "nvidia/cuda:12.9.1-cudnn-devel-ubuntu22.04",
-            }
-          - {
-              target: x86_64-unknown-linux-gnu,
-              suffix: cuda12-sm89,
-              features: cuda,
-              cuda_cap: "89",
-              cuda_image: "nvidia/cuda:12.9.1-cudnn-devel-ubuntu22.04",
-            }
-          - {
-              target: x86_64-unknown-linux-gnu,
-              suffix: cuda12-sm90,
-              features: cuda,
-              cuda_cap: "90",
-              cuda_image: "nvidia/cuda:12.9.1-cudnn-devel-ubuntu22.04",
+              image: "nvidia/cuda:13.0.3-cudnn-devel-ubuntu22.04",
+              runner: ubuntu-latest,
             }
 
-          # CUDA 13 — sm75..sm120 (sm100/sm120 are Blackwell, CUDA 13 only).
+          # ROCm. The image has to carry the ROCm version `cubecl-hip-sys`
+          # binds — 7.1 as pinned today — so this tag moves with that crate.
           - {
               target: x86_64-unknown-linux-gnu,
-              suffix: cuda13-sm75,
-              features: cuda,
-              cuda_cap: "75",
-              cuda_image: "nvidia/cuda:13.0.2-cudnn-devel-ubuntu22.04",
-            }
-          - {
-              target: x86_64-unknown-linux-gnu,
-              suffix: cuda13-sm80,
-              features: cuda,
-              cuda_cap: "80",
-              cuda_image: "nvidia/cuda:13.0.2-cudnn-devel-ubuntu22.04",
-            }
-          - {
-              target: x86_64-unknown-linux-gnu,
-              suffix: cuda13-sm86,
-              features: cuda,
-              cuda_cap: "86",
-              cuda_image: "nvidia/cuda:13.0.2-cudnn-devel-ubuntu22.04",
-            }
-          - {
-              target: x86_64-unknown-linux-gnu,
-              suffix: cuda13-sm89,
-              features: cuda,
-              cuda_cap: "89",
-              cuda_image: "nvidia/cuda:13.0.2-cudnn-devel-ubuntu22.04",
-            }
-          - {
-              target: x86_64-unknown-linux-gnu,
-              suffix: cuda13-sm90,
-              features: cuda,
-              cuda_cap: "90",
-              cuda_image: "nvidia/cuda:13.0.2-cudnn-devel-ubuntu22.04",
-            }
-          - {
-              target: x86_64-unknown-linux-gnu,
-              suffix: cuda13-sm100,
-              features: cuda,
-              cuda_cap: "100",
-              cuda_image: "nvidia/cuda:13.0.2-cudnn-devel-ubuntu22.04",
-            }
-          - {
-              target: x86_64-unknown-linux-gnu,
-              suffix: cuda13-sm120,
-              features: cuda,
-              cuda_cap: "120",
-              cuda_image: "nvidia/cuda:13.0.2-cudnn-devel-ubuntu22.04",
+              suffix: rocm,
+              features: rocm,
+              image: "rocm/dev-ubuntu-24.04:7.1.1",
+              runner: ubuntu-latest,
             }
 
-          # CPU (aarch64) — cross-compiled, no CUDA on ARM.
+          # Vulkan: no SDK needed to build, the loader is found at runtime.
+          - {
+              target: x86_64-unknown-linux-gnu,
+              suffix: vulkan,
+              features: vulkan,
+              image: "",
+              runner: ubuntu-latest,
+            }
+
+          # aarch64 Linux, cross-compiled: CPU, and Vulkan for the ARM boards
+          # and laptops whose GPU has a Vulkan driver (Mesa's Panfrost, Turnip
+          # and Asahi, among others). No CUDA or ROCm on ARM here.
           - {
               target: aarch64-unknown-linux-gnu,
               suffix: cpu,
-              features: "",
-              cuda_cap: "",
-              cuda_image: "",
+              features: cpu,
+              image: "",
+              runner: ubuntu-latest,
+            }
+          - {
+              target: aarch64-unknown-linux-gnu,
+              suffix: vulkan,
+              features: vulkan,
+              image: "",
+              runner: ubuntu-latest,
             }
 
           # macOS, built natively on an Apple Silicon runner with plain cargo:
           # cross has no Apple images, and Xcode's SDK builds for both
-          # architectures. Metal kernels compile at runtime, so no GPU is
-          # needed here.
+          # architectures. Metal is the GPU path on every Mac, Apple Silicon
+          # or an Intel one's AMD or Intel GPU; the CPU builds cover the rest.
           - {
               target: aarch64-apple-darwin,
               suffix: metal,
               features: metal,
-              cuda_cap: "",
-              cuda_image: "",
+              image: "",
               runner: macos-latest,
             }
           - {
               target: aarch64-apple-darwin,
               suffix: cpu,
-              features: "",
-              cuda_cap: "",
-              cuda_image: "",
+              features: cpu,
+              image: "",
               runner: macos-latest,
             }
           - {
               target: x86_64-apple-darwin,
               suffix: metal,
               features: metal,
-              cuda_cap: "",
-              cuda_image: "",
+              image: "",
               runner: macos-latest,
             }
           - {
               target: x86_64-apple-darwin,
               suffix: cpu,
-              features: "",
-              cuda_cap: "",
-              cuda_image: "",
+              features: cpu,
+              image: "",
               runner: macos-latest,
             }
 
-          # Windows, built natively with MSVC and plain cargo. CPU only: no GPU
-          # build for Windows yet.
+          # Windows, built natively with MSVC and plain cargo. CPU only, as in
+          # the releases before Burn: no GPU build for Windows yet.
           - {
               target: x86_64-pc-windows-msvc,
               suffix: cpu,
-              features: "",
-              cuda_cap: "",
-              cuda_image: "",
+              features: cpu,
+              image: "",
               runner: windows-latest,
             }
 
@@ -195,28 +161,39 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo install cross --git https://github.com/cross-rs/cross
 
-      # CUDA builds run inside an `nvidia/cuda:*-devel` image (carries nvcc),
-      # selected per-target via cross's image override. CPU/aarch64 use cross's
-      # default images. CUDA_COMPUTE_CAP picks the compute capability candle
-      # compiles kernels for — no GPU needed at build time. macOS builds use
-      # plain cargo against the runner's Xcode SDK, and Windows builds plain
-      # cargo against the runner's MSVC.
+      # The CUDA and ROCm builds run inside their vendor's devel image, which
+      # carries the toolkit headers those backends bind against, selected
+      # per-target via cross's image override. The other Linux builds use
+      # cross's default images, and the macOS ones plain cargo against the
+      # runner's Xcode SDK, and the Windows one plain cargo against the
+      # runner's MSVC. No GPU is needed at build time and no compute
+      # capability is chosen: CubeCL compiles the kernels on the host that runs
+      # them.
       - name: Build
         shell: bash
-        env:
-          CUDA_COMPUTE_CAP: ${{ matrix.cuda_cap }}
         run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            build=cross
-          else
+          if [ "$RUNNER_OS" != Linux ]; then
             build=cargo
+          else
+            build=cross
+            # cubecl-hip's tracel-llvm-bundler downloads LLVM at build time
+            # into $HOME/.cache and $HOME/.local/share, and a cross container's
+            # HOME is `/`, which the build cannot write. Give the container a
+            # HOME in the mounted target directory; the host's stays as it is,
+            # since cross itself runs there. LLVM is linked statically, so
+            # nothing downloaded is needed at runtime.
+            export CROSS_CONTAINER_OPTS="-e HOME=/target/cross-home"
           fi
-          if [ -n "${{ matrix.cuda_image }}" ]; then
-            export CROSS_TARGET_X86_64_UNKNOWN_LINUX_GNU_IMAGE="${{ matrix.cuda_image }}"
+          if [ -n "${{ matrix.image }}" ]; then
+            export CROSS_TARGET_X86_64_UNKNOWN_LINUX_GNU_IMAGE="${{ matrix.image }}"
           fi
           "$build" build --release --locked --target ${{ matrix.target }} \
-            --features "${{ matrix.features }}" --bin super-voice-backend-whisper
+            --no-default-features --features "${{ matrix.features }}" \
+            --bin super-voice-backend-whisper
 
+      # The binary alone. No kernels ship with it: a GPU build compiles and
+      # tunes its own on its first load, which reports that as its
+      # `initial_setup` phase.
       # A tarball on every platform, since the daemon unpacks only those. The
       # Windows binary keeps its `.exe`, which the daemon looks for there.
       - name: Create tarball

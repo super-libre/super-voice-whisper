@@ -7,7 +7,7 @@
 # src/main.rs (the subprocess entrypoint).
 [package]
   name    = "super-voice-backend-whisper"
-  version = "0.3.0"
+  version = "0.4.0"
   edition = "2024"
   license = "GPL-3.0-only"
   publish = false
@@ -15,12 +15,6 @@
 # Own workspace root — never absorbed into a parent workspace.
 [workspace]
 
-  # cross (cross-rs): forward CUDA_COMPUTE_CAP into the build container so candle's
-  # kernels compile for the requested compute capability — `nvidia-smi` isn't
-  # available inside `docker build`, so without this candle-kernels fails to detect
-  # the cap. The release workflow sets CUDA_COMPUTE_CAP per matrix entry.
-  [workspace.metadata.cross.build.env]
-    passthrough = ["CUDA_COMPUTE_CAP"]
 
 [dependencies]
   anyhow              = "1"
@@ -30,24 +24,61 @@
     default-features = false,
     features         = ["json", "tokio"]
   }
-  byteorder           = "1.5"
   bytes               = "1"
-  # Pinned to the same candle revision the daemon resolves, so the
-  # candle_transformers Whisper API matches.
-  candle-core         = {
-    git = "https://github.com/jorge-menjivar/candle.git",
-    rev = "eef47d5df512eefcba05a4eb7f3716ea2088287b"
+  # The build ID names the marker that says a model's kernels were built by
+  # this binary (`warm_marker` in `src/inference.rs`): CubeCL keys its kernel
+  # cache by the same ID. Already in the graph through CubeCL.
+  buildid             = "1"
+  # The model in `src/whisper` is written against the Burn fork's synced
+  # stack: upstream Burn main at `c446a65` plus the fork's series (fusion
+  # fixes, burn-kquant, attention over appended keys, graph capture) and
+  # burn-kquant's quantize-at-load `loader`, at the tip of the fork branch
+  # `wip/asr-combined`, the rev every Super Voice Burn backend pins. It holds
+  # the shared loader and the two commits that let an f16 convolution run as
+  # a matmul over its columns. Without them the encoder's two conv1d layers
+  # run on `conv_direct` wherever there is no matrix instruction, as on an AMD
+  # BC-250. The CubeCL and cubek forks are patched in below.
+  #
+  # Burn is what buys this backend Vulkan and ROCm, which candle cannot reach
+  # at all: CubeCL compiles every kernel at runtime for whatever device it
+  # finds, so one build per accelerator covers every GPU generation.
+  burn                = {
+    git      = "https://github.com/jorge-menjivar/burn",
+    rev      = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2",
+    features = ["default", "cubecl", "store", "safetensors"]
   }
-  candle-nn           = {
-    git = "https://github.com/jorge-menjivar/candle.git",
-    rev = "eef47d5df512eefcba05a4eb7f3716ea2088287b"
+  # Keeps the decoder's projections and its output head as Q4_K and Q6_K
+  # blocks on the GPU and computes with them there (`src/whisper/kquant.rs`);
+  # its `loader` makes the blocks from the checkpoint's f16 weights at load
+  # and caches them. Its features name the backend its kernels run on.
+  burn-kquant         = {
+    git              = "https://github.com/jorge-menjivar/burn",
+    rev              = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2",
+    default-features = false,
+    features         = ["loader"]
   }
-  candle-transformers = {
-    git = "https://github.com/jorge-menjivar/candle.git",
-    rev = "eef47d5df512eefcba05a4eb7f3716ea2088287b"
+  # Declares reads eager around the decode's token read, so that it is copied
+  # before the next step is queued (`src/whisper/decode.rs`).
+  burn-std            = {
+    git              = "https://github.com/jorge-menjivar/burn",
+    rev              = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2",
+    default-features = false,
+    features         = ["std"]
+  }
+  burn-store          = {
+    git      = "https://github.com/jorge-menjivar/burn",
+    rev      = "b9813dc447c5c0e89a1e871a80c9fdfdb23809d2",
+    features = ["std", "safetensors"]
+  }
+  # CubeCL keeps compiled kernels and tuning results on disk only with its
+  # `persistence` feature. The patch below makes this the fork's crate.
+  cubecl              = {
+    git              = "https://github.com/tracel-ai/cubecl",
+    rev              = "831ada82cdb14650934fccc1e68db8edf2fe51e3",
+    default-features = false,
+    features         = ["persistence"]
   }
   env_logger          = "0.11"
-  futures             = "0.3"
   hyper               = { version = "1", features = ["http1", "server"] }
   hyper-util          = {
     version  = "0.1",
@@ -95,8 +126,34 @@
   }
 
 [features]
-  default    = []
-  cuda       = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
-  # macOS only: candle's Metal backend, which compiles its kernels at runtime.
-  metal      = ["candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
-  flash-attn = ["candle-transformers/flash-attn"]
+  # One accelerator per build, as the asset it ships in declares. `vulkan` is
+  # the default because it builds anywhere: no SDK, and the loader is found at
+  # runtime. Every build also carries Burn's CPU backend (`flex`), which runs
+  # the dense model where the load asks for the CPU or no GPU comes up.
+  default = ["vulkan"]
+  cuda    = ["burn/cuda", "burn/fusion", "cubecl/cuda-cpp", "burn-kquant/cuda", "cpu"]
+  metal   = ["burn/metal", "burn/fusion", "burn-kquant/metal", "cpu"]
+  rocm    = ["burn/rocm", "burn/fusion", "burn-kquant/rocm", "cpu"]
+  vulkan  = ["burn/vulkan", "burn/fusion", "burn-kquant/vulkan", "cpu"]
+  cpu     = ["burn/flex"]
+
+# gemm-f16 0.19, under Burn's CPU backend, inlines Arm fp16 assembly that
+# assembles only once it is inlined into the functions that enable `fp16`.
+# Unoptimized, it is not, and an aarch64 Linux debug build (the CI's tests)
+# fails with "instruction requires: fullfp16". Release builds are unaffected.
+[profile.dev.package.gemm-f16]
+  opt-level = 1
+
+# The CubeCL and cubek the Burn fork builds against: each one's main plus the
+# fork's branch (`wip/cubecl-coal-new`, `wip/cubek-asr-combined`). A `[patch]`
+# in Burn's own manifest does not reach a build that merely depends on Burn, so
+# this backend repeats it.
+[patch."https://github.com/tracel-ai/cubecl"]
+  cubecl             = { git = "https://github.com/jorge-menjivar/cubecl", rev = "d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4" }
+  cubecl-common      = { git = "https://github.com/jorge-menjivar/cubecl", rev = "d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4" }
+  cubecl-environment = { git = "https://github.com/jorge-menjivar/cubecl", rev = "d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4" }
+  cubecl-ir          = { git = "https://github.com/jorge-menjivar/cubecl", rev = "d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4" }
+  cubecl-zspace      = { git = "https://github.com/jorge-menjivar/cubecl", rev = "d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4" }
+
+[patch."https://github.com/tracel-ai/cubek"]
+  cubek = { git = "https://github.com/jorge-menjivar/cubek", rev = "0b1a854ea6a1f41152885ba6041d48024362d361" }

@@ -7,3 +7,6 @@
 
 pub mod context;
 pub mod inference;
+pub mod progress;
+pub mod whisper;
+pub mod words;
