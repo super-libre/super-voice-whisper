@@ -438,9 +438,29 @@ impl Decoder {
     /// Runs the prompt `ids` from position 0 and returns the logits of its
     /// last position, in f32, `(vocab)`. Its keys and values are written into
     /// `state`.
-    pub fn prompt(&self, ids: &[u32], state: &mut DecoderState, device: &Device) -> Tensor<1> {
-        let len = ids.len();
-        let ids: Vec<i64> = ids.iter().copied().map(i64::from).collect();
+    ///
+    /// It runs over `padded` positions, at least its own, the ones past it
+    /// repeating its last token, so that prompts of many lengths are one
+    /// launch shape and their kernels are tuned once. The attention is causal,
+    /// so the positions past the prompt change nothing at or before its last;
+    /// and the keys and values they leave in `state` are each overwritten by
+    /// the step at that position before any step reads them, since a step
+    /// reads only the positions before its own.
+    pub fn prompt(
+        &self,
+        ids: &[u32],
+        padded: usize,
+        state: &mut DecoderState,
+        device: &Device,
+    ) -> Tensor<1> {
+        let real = ids.len();
+        let len = padded.max(real);
+        let ids: Vec<i64> = ids
+            .iter()
+            .chain(std::iter::repeat_n(&ids[real - 1], len - real))
+            .copied()
+            .map(i64::from)
+            .collect();
         let ids = Tensor::<2, Int>::from_data(TensorData::new(ids, [1, len]), device);
         let [_, _, _, head_dim] = state.self_kv.dims();
         let positions = self
@@ -466,7 +486,7 @@ impl Decoder {
             xs = layer.rest(xs + out, cross_k, cross_v);
         }
         let d = xs.dims()[2];
-        let last = self.layer_norm.forward(xs.narrow(1, len - 1, 1));
+        let last = self.layer_norm.forward(xs.narrow(1, real - 1, 1));
         self.embed_tokens.logits(last.reshape([1, d]))
     }
 
@@ -570,5 +590,68 @@ impl Checkpoint {
             tally(&layer.fc2);
         }
         count
+    }
+}
+
+#[cfg(all(test, feature = "cpu"))]
+mod tests {
+    use super::*;
+
+    fn tiny() -> WhisperConfig {
+        WhisperConfig {
+            d_model: 16,
+            encoder_layers: 1,
+            encoder_attention_heads: 2,
+            encoder_ffn_dim: 32,
+            decoder_layers: 2,
+            decoder_attention_heads: 2,
+            decoder_ffn_dim: 32,
+            num_mel_bins: 80,
+            max_source_positions: 8,
+            max_target_positions: 32,
+            vocab_size: 64,
+            suppress_tokens: Vec::new(),
+        }
+    }
+
+    fn values(t: Tensor<1>) -> Vec<f32> {
+        t.into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .unwrap()
+    }
+
+    fn assert_close(a: &[f32], b: &[f32]) {
+        assert_eq!(a.len(), b.len());
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert!((x - y).abs() < 1e-4, "{i}: {x} and {y}");
+        }
+    }
+
+    /// A padded prompt chooses as the prompt does, and the step after it reads
+    /// none of what the padding left in the cache.
+    #[test]
+    fn a_padded_prompt_and_the_step_after_it_are_the_prompt_s() {
+        let device = Device::flex();
+        let cfg = tiny();
+        let decoder = Checkpoint::init(&cfg, Weights::Dense, &device)
+            .model
+            .decoder;
+        // Five tokens, so the step after them is at position 5.
+        let ids = [3, 9, 27, 5, 11];
+        let mut exact = DecoderState::new(&cfg, DType::F32, &device);
+        let mut padded = DecoderState::new(&cfg, DType::F32, &device);
+        assert_close(
+            &values(decoder.prompt(&ids, ids.len(), &mut exact, &device)),
+            &values(decoder.prompt(&ids, 16, &mut padded, &device)),
+        );
+        let step = Step {
+            position: Tensor::from_data(TensorData::new(vec![5i64], [1]), &device),
+            depth: 16,
+        };
+        let token = || Tensor::<2, Int>::from_data(TensorData::new(vec![7i64], [1, 1]), &device);
+        let (after_exact, _) = decoder.step(token(), &step, &exact);
+        let (after_padded, _) = decoder.step(token(), &step, &padded);
+        assert_close(&values(after_exact), &values(after_padded));
     }
 }

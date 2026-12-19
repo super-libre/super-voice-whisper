@@ -25,6 +25,10 @@
     features         = ["json", "tokio"]
   }
   bytes               = "1"
+  # The build ID names the marker that says a model's kernels were built by
+  # this binary (`warm_marker` in `src/inference.rs`): CubeCL keys its kernel
+  # cache by the same ID. Already in the graph through CubeCL.
+  buildid             = "1"
   # The model in `src/whisper` is written against the Burn fork's synced
   # stack: upstream Burn main at `c446a65` plus the fork's series (fusion
   # fixes, burn-kquant, attention over appended keys, graph capture) and

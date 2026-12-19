@@ -23,8 +23,10 @@
 //! Audio is read in 30 s windows, the last one padded with silence, as
 //! OpenAI's decoder reads it.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
@@ -34,6 +36,7 @@ use log::{debug, info, warn};
 use tokenizers::Tokenizer;
 
 use crate::context;
+use crate::progress::{self, Finish, Measure, Phase, Report, Step, Tracker};
 use crate::whisper::audio::{self, CHUNK_FRAMES, SAMPLE_RATE};
 use crate::whisper::config::WhisperConfig;
 use crate::whisper::decode::{Fed, StepDecoder, TOP_K, finish_read, start_read};
@@ -67,6 +70,105 @@ const RECIPE: &str = "token_min";
 /// Where CubeCL keeps compiled kernels and the loader its blocks, when the
 /// daemon grants a place.
 static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+// What a cold warm-up is expected to write to the kernel cache (see
+// [`expected_cache_entries`]). Estimates, from the Qwen ASR backend's counts
+// on the same Burn scaled to Whisper's smaller set of shapes, until a cold
+// load of each is counted: the load logs what its warm-up wrote.
+const CUDA_ENTRIES: u64 = 1300;
+const ROCM_ENTRIES: u64 = 500;
+const METAL_ENTRIES: u64 = 350;
+const VULKAN_ENTRIES: u64 = 600;
+
+/// The entries a first load's warm-up writes to the kernel cache, which is
+/// what its `building_kernels` progress is measured against: tuning results
+/// and compiled kernels both. Only the pace of the bar rides on it; past the
+/// estimate it slows down short of the end rather than stopping (see
+/// [`crate::progress`]).
+fn expected_cache_entries(device_name: &str) -> u64 {
+    match device_name {
+        "cuda" => CUDA_ENTRIES,
+        "rocm" => ROCM_ENTRIES,
+        "metal" => METAL_ENTRIES,
+        _ => VULKAN_ENTRIES,
+    }
+}
+
+/// Where a load records that `model` finished a warm-up on `device_name`,
+/// with `weights` (see [`Precision::weights_id`]) and this build, so that the
+/// next such load is not an initial setup. It sits beside the kernels it
+/// vouches for, so clearing the cache clears it too. `None` on the CPU, which
+/// builds no kernels, and without a cache directory, where every load builds
+/// them.
+///
+/// Named by the binary's build ID, which is what CubeCL keys its compiled
+/// kernels on: any rebuild, a release that keeps its version included,
+/// recompiles all of them, and should say so. Without a build ID the crate
+/// version stands in; every release asset has one, the GNU build ID on Linux
+/// and `LC_UUID` on macOS.
+fn warm_marker(model: &str, device_name: &str, weights: &str) -> Option<PathBuf> {
+    if device_name == "cpu" {
+        return None;
+    }
+    let build = buildid::build_id().map_or_else(
+        || env!("CARGO_PKG_VERSION").to_string(),
+        |id| {
+            id.iter().fold(String::new(), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            })
+        },
+    );
+    CACHE_DIR.get().map(|dir| {
+        dir.join("whisper-warm")
+            .join(format!("{model}-{device_name}-{weights}-{build}"))
+    })
+}
+
+/// Writes `marker`, if there is one, recording a finished warm-up.
+fn mark_warm(marker: Option<&Path>) {
+    let Some(marker) = marker else {
+        return;
+    };
+    let written = marker
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(marker, b""));
+    if let Err(e) = written {
+        warn!("could not mark {} warm: {e}", marker.display());
+    }
+}
+
+/// A first load builds its kernels; a later one, or any on the CPU, only
+/// warms up.
+fn phase_for(marker: Option<&Path>, device_name: &str) -> Phase {
+    if device_name == "cpu" || marker.is_some_and(Path::exists) {
+        Phase::Loading
+    } else {
+        Phase::InitialSetup
+    }
+}
+
+/// The cache depths the warm-up steps at, for a cache of `capacity`
+/// positions: from [`whisper::decode::MIN_DEPTH`], doubling, to the capacity.
+fn warm_up_depths(capacity: usize) -> Vec<usize> {
+    let mut depths = Vec::new();
+    let mut depth = whisper::decode::MIN_DEPTH.min(capacity);
+    loop {
+        depths.push(depth);
+        if depth >= capacity {
+            return depths;
+        }
+        depth = (depth * 2).min(capacity);
+    }
+}
+
+/// The positions a prompt that carries context is padded to on a GPU when
+/// it fits, and otherwise to the longest such prompt (see
+/// [`WhisperEngine::padded_len`]). A dictation context of a prompt line and a
+/// few terms fits; the longest is for one that fills the decoder's half of
+/// the context.
+const SHORT_CONTEXT_PROMPT: usize = 64;
 
 /// What a request asks for besides the transcript (`options.words`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -238,6 +340,40 @@ fn weights_for(device: &Device, device_name: &str) -> Result<(DType, Precision)>
     Ok((dtype, precision))
 }
 
+/// Reads the checkpoint `weights` into the model `config` describes, under
+/// `tracker`'s `loading_weights` step, measured in the checkpoint's bytes.
+fn load_weights(
+    config: &WhisperConfig,
+    weights: &Path,
+    precision: Precision,
+    dtype: DType,
+    device: &Device,
+    tracker: &Tracker<'_>,
+) -> Result<Checkpoint> {
+    let total = std::fs::metadata(weights)
+        .with_context(|| format!("read {}", weights.display()))?
+        .len();
+    let read = Arc::new(AtomicU64::new(0));
+    tracker.enter(
+        Step::LoadingWeights,
+        Measure::Count {
+            done: Arc::clone(&read),
+            total,
+        },
+    );
+    whisper::load(
+        config,
+        weights,
+        precision,
+        dtype,
+        CACHE_DIR.get().map(PathBuf::as_path),
+        device,
+        &read,
+    )
+    .map_err(anyhow::Error::msg)
+    .context("load model weights")
+}
+
 impl WhisperEngine {
     /// Load a Whisper model from a directory containing `config.json`,
     /// `tokenizer.json`, and `model.safetensors` (and `generation_config.json`
@@ -257,6 +393,59 @@ impl WhisperEngine {
     /// device comes up, the config/tokenizer can't be parsed, or weights fail
     /// to load or warm up.
     pub fn load(model_dir: &Path, model_name: &str, force_cpu: bool) -> Result<Self> {
+        Self::load_reporting(model_dir, model_name, force_cpu, &|_| {})
+    }
+
+    /// [`Self::load`], reporting how far it has got into `report` as it goes:
+    /// the `phase`, `step` and `progress` of `GET /v1/status`. A GPU load
+    /// whose kernels this build has not built yet is an initial setup, and
+    /// its warm-up builds them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load`].
+    pub fn load_reporting(
+        model_dir: &Path,
+        model_name: &str,
+        force_cpu: bool,
+        report: &(dyn Fn(Report) + Sync),
+    ) -> Result<Self> {
+        let started = Instant::now();
+        let (device, device_name) = select_device(force_cpu)?;
+        let (dtype, precision) = weights_for(&device, device_name)?;
+        let marker = warm_marker(model_name, device_name, &precision.weights_id(dtype));
+        let phase = phase_for(marker.as_deref(), device_name);
+        info!("Whisper: loading {model_name} ({phase:?})");
+        let tracker = Tracker::new(phase, report);
+        // Samples the load beside it. `Finish` stops the sampler however the
+        // load ends, a panic included: the scope waits for it before it lets
+        // a panic through.
+        let engine = std::thread::scope(|scope| {
+            scope.spawn(|| tracker.run());
+            let _finish = Finish(&tracker);
+            Self::load_tracked(
+                model_dir,
+                model_name,
+                (device, device_name),
+                (dtype, precision),
+                phase,
+                &tracker,
+            )
+        })?;
+        mark_warm(marker.as_deref());
+        info!("Whisper loaded in {:.1} s", started.elapsed().as_secs_f32());
+        Ok(engine)
+    }
+
+    /// [`Self::load_reporting`] on `device`, with `weights`, under `tracker`.
+    fn load_tracked(
+        model_dir: &Path,
+        model_name: &str,
+        (device, device_name): (Device, &'static str),
+        (dtype, precision): (DType, Precision),
+        phase: Phase,
+        tracker: &Tracker<'_>,
+    ) -> Result<Self> {
         let started = Instant::now();
         let files = resolve_files(model_dir)?;
         let is_english_only = is_english_only_model(model_name);
@@ -297,19 +486,7 @@ impl WhisperEngine {
         // Every token from `<|endoftext|>` on is special.
         let token_bytes = TokenBytes::new(&tokenizer, eot_token);
 
-        let (device, device_name) = select_device(force_cpu)?;
-        let (dtype, precision) = weights_for(&device, device_name)?;
-        let cache_dir = CACHE_DIR.get().map(PathBuf::as_path);
-        let model = whisper::load(
-            &config,
-            &files.weights,
-            precision,
-            dtype,
-            cache_dir,
-            &device,
-        )
-        .map_err(anyhow::Error::msg)
-        .context("load model weights")?;
+        let model = load_weights(&config, &files.weights, precision, dtype, &device, tracker)?;
         let (blocks, projections) = model.blocks_count();
         info!(
             "Whisper model read in {:.1} s on {device_name} ({dtype:?}, {}: {blocks} of \
@@ -345,15 +522,40 @@ impl WhisperEngine {
             is_english_only,
             language_token_ids,
         };
-        let warm = Instant::now();
-        engine.warm_up().context("warming up")?;
-        info!(
-            "Whisper warmed up in {:.1} s ({} steps captured); loaded in {:.1} s",
-            warm.elapsed().as_secs_f32(),
-            engine.steps.captures(),
-            started.elapsed().as_secs_f32()
-        );
+        engine.warm_up_tracked(phase, tracker)?;
         Ok(engine)
+    }
+
+    /// The load's warm-up (see [`Self::warm_up`]), under `tracker`: on an
+    /// initial setup it builds the kernels, measured in the entries it writes
+    /// to the kernel cache, and on a later load it finds them there, measured
+    /// in the parts of the warm-up done.
+    fn warm_up_tracked(&mut self, phase: Phase, tracker: &Tracker<'_>) -> Result<()> {
+        let warm = Instant::now();
+        let entries = progress::cache_entries();
+        let done = Arc::new(AtomicU64::new(0));
+        match phase {
+            Phase::InitialSetup => tracker.enter(
+                Step::BuildingKernels,
+                Measure::cache_entries(expected_cache_entries(self.device_name)),
+            ),
+            Phase::Loading => tracker.enter(
+                Step::WarmingUp,
+                Measure::Count {
+                    done: Arc::clone(&done),
+                    total: self.warm_up_units(),
+                },
+            ),
+        }
+        self.warm_up(&done).context("warming up")?;
+        // What `expected_cache_entries` is calibrated against, on a cold load.
+        info!(
+            "Whisper warmed up in {:.1} s ({} steps captured, {} kernel-cache entries written)",
+            warm.elapsed().as_secs_f32(),
+            self.steps.captures(),
+            progress::cache_entries().saturating_sub(entries),
+        );
+        Ok(())
     }
 
     pub fn device_label(&self) -> &'static str {
@@ -375,25 +577,101 @@ impl WhisperEngine {
     /// scored and not, at every depth of the cache. The steps write keys and
     /// values past the prompt, which a request's own steps overwrite before
     /// they read them.
-    fn warm_up(&mut self) -> Result<()> {
+    ///
+    /// The prompts are every shape a request's can take (see
+    /// [`Self::padded_len`]): the start of transcript alone, then with the
+    /// shortest and the longest dictation context, and the start of
+    /// transcript that detects the language. A GPU tunes its kernels for
+    /// each, which on a cold cache would otherwise land on the first
+    /// dictation that carries a context.
+    ///
+    /// Counts each part done into `done`, [`Self::warm_up_units`] of them in
+    /// all.
+    fn warm_up(&mut self, done: &AtomicU64) -> Result<()> {
         let silence = vec![0f32; SAMPLE_RATE as usize];
         let windows = audio::windows(&silence, &self.mel_filters, self.config.num_mel_bins);
         self.encode(windows.window(0));
+        done.fetch_add(1, Ordering::Relaxed);
+        if !self.is_english_only {
+            self.detect_language()?;
+            done.fetch_add(1, Ordering::Relaxed);
+        }
+        for context in self.warm_up_contexts() {
+            let prompt = self.sequence(&vec![self.eot_token; context], Some("en"))?;
+            self.prompt(&prompt, false)?;
+            done.fetch_add(1, Ordering::Relaxed);
+        }
         let prompt = self.sequence(&[], Some("en"))?;
-        let capacity = self.steps.capacity();
+        let depths = warm_up_depths(self.steps.capacity());
         for scored in [false, true] {
             let first = self.prompt(&prompt, scored)?;
-            let mut depth = whisper::decode::MIN_DEPTH.min(capacity);
-            loop {
+            done.fetch_add(1, Ordering::Relaxed);
+            for &depth in &depths {
                 let next = self.steps.enqueue(depth - 1, Fed::Host(first), scored);
                 finish_read(start_read(next)).map_err(anyhow::Error::msg)?;
-                if depth >= capacity {
-                    break;
-                }
-                depth = (depth * 2).min(capacity);
+                done.fetch_add(1, Ordering::Relaxed);
             }
         }
         Ok(())
+    }
+
+    /// The context lengths, in tokens, the warm-up prompts with: one for each
+    /// padded shape (see [`Self::padded_len`]). None on the CPU, which tunes
+    /// nothing and pads nothing.
+    fn warm_up_contexts(&self) -> Vec<usize> {
+        if self.device_name == "cpu" {
+            return Vec::new();
+        }
+        let mut contexts = vec![1, self.max_context_tokens()];
+        contexts.dedup_by_key(|&mut context| self.padded_len(self.bare_prompt_len() + 1 + context));
+        contexts
+    }
+
+    /// The parts of [`Self::warm_up`]: the encoder, the language detection
+    /// of a multilingual model, a prompt with each context, then for scored
+    /// and not, the prompt and a step at each depth.
+    fn warm_up_units(&self) -> u64 {
+        let depths = warm_up_depths(self.steps.capacity()).len() as u64;
+        1 + u64::from(!self.is_english_only)
+            + self.warm_up_contexts().len() as u64
+            + 2 * (1 + depths)
+    }
+
+    /// The most tokens of dictation context a prompt carries: half the
+    /// decoder's context, less the `<|startofprev|>` that opens them, as
+    /// OpenAI's decoder keeps.
+    fn max_context_tokens(&self) -> usize {
+        self.config.max_target_positions / 2 - 1
+    }
+
+    /// The length of a prompt with no context: `<|startoftranscript|>`, the
+    /// language and the task on a multilingual model, `<|notimestamps|>`.
+    fn bare_prompt_len(&self) -> usize {
+        if self.is_english_only { 2 } else { 4 }
+    }
+
+    /// The positions a prompt of `len` runs over (see [`Decoder::prompt`]).
+    ///
+    /// GPU kernels are tuned for each power of two a prompt's length reaches,
+    /// minutes of work on a cold cache, which the warm-up can only do for
+    /// lengths it runs. So on a GPU a prompt that carries context is padded
+    /// to [`SHORT_CONTEXT_PROMPT`] positions, or to the longest a context
+    /// makes when it is longer: with the prompt without one, three shapes
+    /// serve every request. The CPU tunes nothing, and runs a prompt at its
+    /// own length.
+    ///
+    /// [`Decoder::prompt`]: crate::whisper::model::Decoder::prompt
+    fn padded_len(&self, len: usize) -> usize {
+        if self.device_name == "cpu" || len <= self.bare_prompt_len() {
+            return len;
+        }
+        let longest =
+            (self.bare_prompt_len() + 1 + self.max_context_tokens()).min(self.steps.capacity());
+        if len <= SHORT_CONTEXT_PROMPT.min(longest) {
+            SHORT_CONTEXT_PROMPT.min(longest)
+        } else {
+            longest.max(len)
+        }
     }
 
     /// One-shot transcription. `context` is the user's dictation context,
@@ -525,7 +803,7 @@ impl WhisperEngine {
         if context.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let max = self.config.max_target_positions / 2 - 1;
+        let max = self.max_context_tokens();
         let kept = context::fit(&self.tokenizer, context, max)?;
         // A prompt carries the leading space a word in running text has, as
         // OpenAI's decoder encodes one.
@@ -572,7 +850,7 @@ impl WhisperEngine {
         let (sot, device) = (self.sot_token, self.device.clone());
         let logits = self
             .steps
-            .with_state(|state| decoder.prompt(&[sot], state, &device));
+            .with_state(|state| decoder.prompt(&[sot], 1, state, &device));
         let scores: Vec<f32> = logits
             .try_into_data()
             .map_err(|e| anyhow!("reading the language logits: {e}"))?
@@ -601,11 +879,12 @@ impl WhisperEngine {
     /// Runs `prompt` from position 0 and returns the token it chooses; its
     /// scores row, when `scored`, is kept at the prompt's last position.
     fn prompt(&mut self, prompt: &[u32], scored: bool) -> Result<u32> {
+        let padded = self.padded_len(prompt.len());
         let decoder = &self.model.model.decoder;
         let device = self.device.clone();
         let logits = self
             .steps
-            .with_state(|state| decoder.prompt(prompt, state, &device));
+            .with_state(|state| decoder.prompt(prompt, padded, state, &device));
         let (token, row) = self.steps.chooser().choose(logits, scored);
         if let Some(row) = row {
             self.steps.write_scores(prompt.len() - 1, row);

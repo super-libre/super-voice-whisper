@@ -21,6 +21,8 @@ pub mod kquant;
 pub mod model;
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use burn::nn::{LinearConfig, LinearLayout};
 use burn::prelude::*;
@@ -29,7 +31,7 @@ use burn_kquant::BlockKind;
 use burn_kquant::loader::{Mix, Placement, Role};
 use burn_store::{
     ApplyResult, FloatCastAdapter, ModuleAdapter, ModuleContext, ModuleSnapshot, SafetensorsStore,
-    StoreTensor,
+    StoreTensor, bridge,
 };
 
 use crate::whisper::config::WhisperConfig;
@@ -254,17 +256,51 @@ impl ModuleAdapter for CheckpointAdapter {
     }
 }
 
+/// Counts the checkpoint's bytes into `read` as each tensor's are drawn, which
+/// is how far a load has got. First in the chain, so it counts what the file
+/// holds rather than what a cast turns it into.
+///
+/// Adapted from the Qwen ASR backend's adapter of the same name.
+#[derive(Debug, Clone)]
+struct ReadCounter(Arc<AtomicU64>);
+
+impl ModuleAdapter for ReadCounter {
+    fn adapt(&self, tensor: StoreTensor, _ctx: ModuleContext<'_>) -> StoreTensor {
+        let read = Arc::clone(&self.0);
+        let bytes = tensor.byte_len() as u64;
+        let (name, dtype, shape) = (
+            tensor.name().to_string(),
+            tensor.dtype(),
+            tensor.shape().into(),
+        );
+        bridge::map_data(tensor, name, dtype, shape, move |data| {
+            read.fetch_add(bytes, Ordering::Relaxed);
+            data
+        })
+    }
+
+    fn clone_box(&self) -> Box<dyn ModuleAdapter> {
+        Box::new(self.clone())
+    }
+}
+
 /// Fills `model`, freshly built, from the checkpoint `weights`, casting every
-/// weight to `dtype`. `blocks` are the checkpoint's tensors the model already
-/// holds as blocks, which no parameter claims.
+/// weight to `dtype` and counting the bytes it reads into `read`. `blocks` are
+/// the checkpoint's tensors the model already holds as blocks, which no
+/// parameter claims.
 fn fill(
     mut model: Checkpoint,
     weights: &Path,
     dtype: DType,
+    read: &Arc<AtomicU64>,
     blocks: &[String],
 ) -> Result<Checkpoint, String> {
     let mut store = SafetensorsStore::from_file(weights)
-        .with_from_adapter(CheckpointAdapter.chain(FloatCastAdapter::to(dtype)))
+        .with_from_adapter(
+            ReadCounter(Arc::clone(read))
+                .chain(CheckpointAdapter)
+                .chain(FloatCastAdapter::to(dtype)),
+        )
         .allow_partial(true);
     let mut result: ApplyResult = model
         .load_from(&mut store)
@@ -301,7 +337,8 @@ fn fill(
 
 /// Builds the model `cfg` describes from the checkpoint `weights`, its
 /// matrices kept as `precision` places them, in `dtype`. The blocks come from,
-/// or go to, a cache in `cache_dir` when there is one.
+/// or go to, a cache in `cache_dir` when there is one. The checkpoint's bytes
+/// are counted into `read` as they are read, or found in that cache.
 ///
 /// # Errors
 ///
@@ -314,12 +351,14 @@ pub fn load(
     dtype: DType,
     cache_dir: Option<&Path>,
     device: &Device,
+    read: &Arc<AtomicU64>,
 ) -> Result<Checkpoint, String> {
     if !precision.any_blocks() {
         return fill(
             Checkpoint::init(cfg, Weights::Dense, device),
             weights,
             dtype,
+            read,
             &[],
         );
     }
@@ -329,7 +368,8 @@ pub fn load(
     let mut quantizer = burn_kquant::loader::Quantizer::new(
         checkpoint,
         precision.placement(cfg.encoder_layers, cfg.decoder_layers),
-    );
+    )
+    .with_read_counter(Arc::clone(read));
     if let Some(path) = cache_dir
         .and_then(|dir| burn_kquant::loader::BlockCache::path(dir, &files, &precision.tag()))
     {
@@ -351,7 +391,7 @@ pub fn load(
     if let Some(error) = quantizer.error() {
         return Err(format!("quantizing the weights: {error}"));
     }
-    let model = fill(model, weights, dtype, &quantizer.taken())?;
+    let model = fill(model, weights, dtype, read, &quantizer.taken())?;
     quantizer.finish();
     Ok(model)
 }

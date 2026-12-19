@@ -15,7 +15,10 @@
   version     = "0.3.0"
   kind        = "subprocess"
   entrypoint  = "super-voice-backend-whisper"
-  contract    = "v2"
+  # v3: the daemon keeps a cache directory for the GPU kernels a first load
+  # builds, and reads the load's progress, so an older daemon neither rebuilds
+  # them on every load nor cuts a slow first load off.
+  contract    = "v3"
   license     = "GPL-3.0-only"
   description = "Local Whisper speech-to-text."
 

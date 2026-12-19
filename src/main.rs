@@ -33,6 +33,7 @@ use tokio::sync::mpsc;
 
 use super_voice_backend_whisper::context;
 use super_voice_backend_whisper::inference::{self, Transcript, WhisperEngine, WordsWanted};
+use super_voice_backend_whisper::progress::Report;
 
 /// This backend implements exactly one provider (the model routing class every
 /// one of its models declares). A `/v1/load` naming any other provider is
@@ -86,6 +87,8 @@ struct Status {
     model: Option<String>,
     device: Option<String>,
     reason: Option<String>,
+    /// How far a load has got, sent only while `state` is `loading`.
+    report: Report,
 }
 
 impl Default for Status {
@@ -95,6 +98,7 @@ impl Default for Status {
             model: None,
             device: None,
             reason: None,
+            report: Report::default(),
         }
     }
 }
@@ -273,7 +277,24 @@ async fn get_status(State(s): State<Arc<AppState>>) -> Json<Value> {
     if let Some(r) = &st.reason {
         out["reason"] = json!(r);
     }
+    if matches!(st.state, LoadState::Loading) {
+        add_report(&mut out, st.report);
+    }
     Json(out)
+}
+
+/// A load's `phase`, `step` and `progress`, each only once it has said: an
+/// absent `progress` reads as indeterminate.
+fn add_report(body: &mut Value, report: Report) {
+    if let Some(phase) = report.phase {
+        body["phase"] = json!(phase.as_str());
+    }
+    if let Some(step) = report.step {
+        body["step"] = json!(step.as_str());
+    }
+    if let Some(progress) = report.progress {
+        body["progress"] = json!(progress);
+    }
 }
 
 #[derive(Deserialize)]
@@ -311,15 +332,25 @@ async fn load(State(s): State<Arc<AppState>>, Json(req): Json<LoadReq>) -> impl 
         st.model = Some(req.name.clone());
         st.device = None;
         st.reason = None;
+        st.report = Report::default();
     }
     let dir = s.backend_dir.join("models").join(&req.name);
     let force_cpu = req.device.as_deref() == Some("cpu");
     let model_name = req.name.clone();
     let s2 = Arc::clone(&s);
     tokio::spawn(async move {
-        let res =
-            tokio::task::spawn_blocking(move || WhisperEngine::load(&dir, &model_name, force_cpu))
-                .await;
+        let reporter = Arc::clone(&s2);
+        let res = tokio::task::spawn_blocking(move || {
+            // A report that arrives once the load has ended changes nothing.
+            let report = move |report: Report| {
+                let mut st = reporter.status.lock().unwrap();
+                if matches!(st.state, LoadState::Loading) {
+                    st.report = report;
+                }
+            };
+            WhisperEngine::load_reporting(&dir, &model_name, force_cpu, &report)
+        })
+        .await;
         match res {
             Ok(Ok(engine)) => {
                 let label = engine.device_label().to_string();
@@ -661,6 +692,88 @@ mod tests {
         assert_eq!(LoadState::Loading.as_str(), "loading");
         assert_eq!(LoadState::Ready.as_str(), "ready");
         assert_eq!(LoadState::Error.as_str(), "error");
+    }
+
+    #[tokio::test]
+    async fn status_reports_progress_only_while_loading() {
+        use super_voice_backend_whisper::progress::{Phase, Step};
+
+        let state = test_state();
+        let status = || async {
+            let resp = router(Arc::clone(&state))
+                .oneshot(Request::get("/v1/status").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            json_body(resp).await
+        };
+        let set = |load: LoadState, report: Report| {
+            let mut st = state.status.lock().unwrap();
+            st.state = load;
+            st.model = Some("whisper-tiny".to_string());
+            st.report = report;
+        };
+
+        // Before the load has said anything.
+        set(LoadState::Loading, Report::default());
+        let v = status().await;
+        assert_eq!(v["state"], "loading");
+        for field in ["phase", "step", "progress"] {
+            assert!(v.get(field).is_none(), "{field} before the load said: {v}");
+        }
+
+        // A first load: the weights, then the kernels built.
+        for (step, wire) in [
+            (Step::LoadingWeights, "loading_weights"),
+            (Step::BuildingKernels, "building_kernels"),
+        ] {
+            set(
+                LoadState::Loading,
+                Report {
+                    phase: Some(Phase::InitialSetup),
+                    step: Some(step),
+                    progress: Some(0.5),
+                },
+            );
+            let v = status().await;
+            assert_eq!(v["phase"], "initial_setup");
+            assert_eq!(v["step"], wire);
+            assert_eq!(v["progress"], 0.5);
+            assert_eq!(v["model"]["name"], "whisper-tiny");
+        }
+
+        // A later load: the weights, then a warm-up that finds them built.
+        for (step, wire) in [
+            (Step::LoadingWeights, "loading_weights"),
+            (Step::WarmingUp, "warming_up"),
+        ] {
+            set(
+                LoadState::Loading,
+                Report {
+                    phase: Some(Phase::Loading),
+                    step: Some(step),
+                    progress: Some(0.25),
+                },
+            );
+            let v = status().await;
+            assert_eq!(v["phase"], "loading");
+            assert_eq!(v["step"], wire);
+            assert_eq!(v["progress"], 0.25);
+        }
+
+        // Nothing once the load has ended, however it ended.
+        let late = Report {
+            phase: Some(Phase::InitialSetup),
+            step: Some(Step::BuildingKernels),
+            progress: Some(0.9),
+        };
+        for (load, wire) in [(LoadState::Ready, "ready"), (LoadState::Error, "error")] {
+            set(load, late);
+            let v = status().await;
+            assert_eq!(v["state"], wire);
+            for field in ["phase", "step", "progress"] {
+                assert!(v.get(field).is_none(), "{field} once {wire}: {v}");
+            }
+        }
     }
 
     #[tokio::test]
