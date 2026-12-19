@@ -77,6 +77,17 @@ impl Backend {
         path: &str,
         body: Vec<u8>,
     ) -> std::io::Result<(u16, Vec<u8>)> {
+        self.request_with_headers(method, path, body, &[]).await
+    }
+
+    /// Like [`Self::request`], with `headers` added to the request.
+    pub async fn request_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        body: Vec<u8>,
+        headers: &[(&str, String)],
+    ) -> std::io::Result<(u16, Vec<u8>)> {
         let io = TokioIo::new(connect(&self.socket).await?);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
             .await
@@ -84,14 +95,16 @@ impl Backend {
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        let req = hyper::Request::builder()
+        let mut req = hyper::Request::builder()
             .method(method)
             .uri(path)
             .header("host", "backend.local")
             .header("content-type", "application/json")
-            .header("x-stt-model", "whisper-tiny")
-            .body(Full::new(Bytes::from(body)))
-            .unwrap();
+            .header("x-stt-model", "whisper-tiny");
+        for (name, value) in headers {
+            req = req.header(*name, value);
+        }
+        let req = req.body(Full::new(Bytes::from(body))).unwrap();
         let resp = sender
             .send_request(req)
             .await
@@ -131,12 +144,41 @@ impl Backend {
         sample_rate: u32,
         language: Option<&str>,
     ) -> (u16, Value) {
+        self.transcribe_with_context(audio, sample_rate, language, None, &[])
+            .await
+    }
+
+    /// Like [`Self::transcribe_with_language`], with the dictation context a
+    /// Super Voice daemon sends: `prompt` and `vocabulary`, as the JSON
+    /// headers `x-voice-prompt` and `x-voice-vocabulary`, each left out when
+    /// empty.
+    pub async fn transcribe_with_context(
+        &self,
+        audio: &[f32],
+        sample_rate: u32,
+        language: Option<&str>,
+        prompt: Option<&str>,
+        vocabulary: &[&str],
+    ) -> (u16, Value) {
+        let mut headers = Vec::new();
+        if let Some(prompt) = prompt {
+            headers.push(("x-voice-prompt", serde_json::to_string(prompt).unwrap()));
+        }
+        if !vocabulary.is_empty() {
+            headers.push((
+                "x-voice-vocabulary",
+                serde_json::to_string(vocabulary).unwrap(),
+            ));
+        }
         let mut payload = serde_json::json!({ "audio_data": audio, "sample_rate": sample_rate });
         if let Some(lang) = language {
             payload["language"] = serde_json::Value::String(lang.to_string());
         }
         let body = serde_json::to_vec(&payload).unwrap();
-        let (status, body) = self.request("POST", "/v1/transcribe", body).await.unwrap();
+        let (status, body) = self
+            .request_with_headers("POST", "/v1/transcribe", body, &headers)
+            .await
+            .unwrap();
         (status, serde_json::from_slice(&body).unwrap())
     }
 

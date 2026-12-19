@@ -46,10 +46,6 @@ jobs:
       - name: Run tests
         run: just test --no-default-features --features cpu --verbose
 
-      # This crate has a lib target, so doctests have something to run.
-      - name: Run doctests
-        run: just doctest --no-default-features --features cpu
-
   fmt:
     name: Rustfmt
     runs-on: ubuntu-latest

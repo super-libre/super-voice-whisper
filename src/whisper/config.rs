@@ -69,15 +69,6 @@ impl WhisperConfig {
         );
         Ok(config)
     }
-
-    /// The same model with at most `layers` encoder and decoder layers, for a
-    /// warm-up that only compiles kernels.
-    #[must_use]
-    pub fn truncated(mut self, layers: usize) -> Self {
-        self.encoder_layers = self.encoder_layers.min(layers);
-        self.decoder_layers = self.decoder_layers.min(layers);
-        self
-    }
 }
 
 #[cfg(test)]
@@ -104,6 +95,5 @@ mod tests {
         .unwrap();
         let config = WhisperConfig::read(dir.path()).unwrap();
         assert_eq!(config.suppress_tokens, [1, 2, 7]);
-        assert_eq!(config.truncated(2).encoder_layers, 2);
     }
 }

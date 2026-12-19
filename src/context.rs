@@ -268,4 +268,49 @@ mod tests {
         assert_eq!(last_sentence(cut_before(text, 12)), "Siobhan,");
         assert_eq!(last_sentence("\nNotes"), "\nNotes");
     }
+
+    /// whisper-tiny's tokenizer, downloaded from Hugging Face the first time
+    /// into the folder the ignored tests in `tests/transcribe_e2e.rs` keep
+    /// whisper-tiny in.
+    fn whisper_tiny_tokenizer() -> Tokenizer {
+        let dir = dirs::cache_dir()
+            .expect("cache dir")
+            .join("super-voice-whisper-test/models/whisper-tiny");
+        let path = dir.join("tokenizer.json");
+        if !path.metadata().is_ok_and(|m| m.len() > 0) {
+            std::fs::create_dir_all(&dir).unwrap();
+            let url = "https://huggingface.co/openai/whisper-tiny/resolve/main/tokenizer.json";
+            eprintln!("downloading {url}");
+            let bytes = reqwest::blocking::get(url)
+                .and_then(reqwest::blocking::Response::error_for_status)
+                .and_then(reqwest::blocking::Response::bytes)
+                .unwrap();
+            // The end-to-end tests may download it at once; the last rename
+            // wins with the same bytes.
+            let tmp = dir.join(format!(".tokenizer.json.{}.tmp", std::process::id()));
+            std::fs::write(&tmp, bytes).unwrap();
+            std::fs::rename(&tmp, &path).unwrap();
+        }
+        Tokenizer::from_file(&path).unwrap()
+    }
+
+    /// A context past Whisper's budget is cut at a whole term, keeping its
+    /// start, and what is kept fits the 223 tokens the previous text may take.
+    #[test]
+    #[ignore = "pulls whisper-tiny's tokenizer from Hugging Face"]
+    fn a_long_context_is_cut_to_whole_terms_within_the_budget() {
+        let tokenizer = whisper_tiny_tokenizer();
+        let terms: Vec<String> = (0..300).map(|i| format!("Term{i}")).collect();
+        let context = fold(Some("Notes."), &terms);
+
+        let kept = fit(&tokenizer, &context, 223).unwrap();
+        assert!(
+            kept.starts_with("Term0, Term1,"),
+            "the start is kept: {kept:?}"
+        );
+        let last = kept.trim_end_matches(',').rsplit(", ").next().unwrap();
+        assert!(terms.iter().any(|t| t == last), "{last:?} is a whole term");
+        let tokens = tokenizer.encode(format!(" {kept}"), false).unwrap();
+        assert!(tokens.len() <= 224, "{} tokens", tokens.len());
+    }
 }
