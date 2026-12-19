@@ -106,6 +106,14 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      # Debug: the runner's resources before anything runs.
+      - name: Runner resources (debug)
+        run: |
+          set -x
+          uname -a; nproc; free -m; swapon --show; df -h; cat /proc/pressure/memory
+          systemctl list-units --all --no-pager | grep -iE 'oom|earlyoom' || true
+          ld --version | head -1; cc --version | head -1
+
       - uses: taiki-e/install-action@v2
         with:
           tool: just
@@ -124,6 +132,11 @@ jobs:
             target
           key: ${{ runner.os }}-arm64-cargo-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: Disk after cache restore (debug)
+        run: |
+          free -m; df -h .
+          du -sh target ~/.cargo/registry ~/.cargo/git 2>/dev/null || true
+
       - name: Run clippy (Vulkan)
         run: just check --no-default-features --features vulkan
 
@@ -131,7 +144,38 @@ jobs:
         run: just check --no-default-features --features cpu
 
       - name: Run tests (CPU)
-        run: just test --no-default-features --features cpu
+        run: |
+          # Debug: print memory, swap, PSI, disk and the biggest processes
+          # every 5 s into the log (live, so it survives a runner shutdown)
+          # and into a file for the artifact.
+          mon() {
+            while :; do
+              line="[mon $(date +%T)] $(free -m | awk '/^Mem/{printf "used=%dM avail=%dM cache=%dM",$3,$7,$6} /^Swap/{printf " swap=%d/%dM",$3,$2}') psi=$(awk '/^some/{print $2}' /proc/pressure/memory) disk_avail=$(df -BM --output=avail . | tail -1 | tr -d ' ') oom_lines=$(sudo dmesg | grep -ciE 'out of memory|oom-kill|killed process') top: $(ps -eo rss=,comm= --sort=-rss | head -8 | awk '{printf "%s=%dM ",$2,$1/1024}')"
+              echo "$line"
+              echo "$line" >> "$RUNNER_TEMP/mon.log"
+              sleep 5
+            done
+          }
+          mon &
+          MON=$!
+          trap 'kill $MON 2>/dev/null || true' EXIT
+          just test --no-default-features --features cpu
+
+      - name: Kernel and journal tail (debug)
+        if: always()
+        run: |
+          free -m; df -h .
+          sudo dmesg -T | tail -80
+          sudo journalctl --since "-20 min" --no-pager | grep -iE 'oom|out of memory|memory|kill|sigterm|shutdown|runner' | tail -80 || true
+          ls -la target/debug/build/super-voice-backend-whisper/*/out/ 2>/dev/null | awk '{print $5, $9}' || true
+
+      - name: Upload monitor log (debug)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: aarch64-monitor
+          path: ${{ runner.temp }}/mon.log
+          if-no-files-found: warn
 
   # The macOS builds get a runner of their own: the Metal backend binds Apple's
   # frameworks, and oniguruma compiles C against Apple's SDK, so neither can be
