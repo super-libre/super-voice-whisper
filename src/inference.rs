@@ -820,7 +820,8 @@ impl WhisperEngine {
     /// Whisper's decoder holds `max_target_positions` tokens, and OpenAI's
     /// decoder gives the previous text at most half of them, less one, so the
     /// transcription keeps the other half: 223 tokens on every Whisper model.
-    /// [`context::fit`] keeps the start of a longer context, cut at a word.
+    /// [`context::fit`] keeps the start of a longer context, cut after its
+    /// last full sentence, or at a word when no sentence ends in time.
     fn prompt_tokens(&self, context: &str) -> Result<Vec<u32>> {
         if context.trim().is_empty() {
             return Ok(Vec::new());
