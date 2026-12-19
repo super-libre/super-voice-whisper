@@ -173,8 +173,9 @@ jobs:
 
   # Windows gets a runner of its own too: oniguruma compiles C with MSVC, and
   # the backend serves a named pipe there, which only a Windows build checks.
-  # The release ships the CPU build for Windows, so it lints and tests that
-  # one, and lints the Vulkan build as well, which Burn supports there.
+  # The release ships the CPU and Vulkan builds for Windows, so it lints both,
+  # and runs the suite on the CPU one; the Vulkan build's tests would need a
+  # GPU the runner does not have.
   windows:
     name: Windows
     runs-on: windows-latest
