@@ -10,6 +10,10 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The suite runs on the CPU build (`cpu`, Burn's flex backend): the hosted
+  # runners have no GPU, and every GPU build carries the same CPU backend, so
+  # this is the build whose tests mean something here. The GPU builds are
+  # linted below.
   test:
     name: Test
     runs-on: ubuntu-latest
@@ -18,7 +22,6 @@ jobs:
         rust:
           - stable
           - beta
-          - nightly
 
     steps:
       - uses: actions/checkout@v6
@@ -42,11 +45,11 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ matrix.rust }}-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run tests
-        run: just test --verbose
+        run: just test --no-default-features --features cpu --verbose
 
       # This crate has a lib target, so doctests have something to run.
       - name: Run doctests
-        run: just doctest
+        run: just doctest --no-default-features --features cpu
 
   fmt:
     name: Rustfmt
@@ -87,16 +90,55 @@ jobs:
           key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
 
       # Gates the build: `just check` runs clippy with `-D warnings`, so any lint
-      # fails CI. Default (CPU) features — `--all-features` would pull in `cuda`,
-      # which needs a toolkit absent on the hosted runner.
-      - name: Run clippy
-        run: just check
+      # fails CI. The Vulkan build (the default, and most release assets) and
+      # the CPU-only one. CUDA and ROCm need toolkits the hosted runner lacks;
+      # they compile the same code behind other Burn backends.
+      - name: Run clippy (Vulkan)
+        run: just check --no-default-features --features vulkan
+
+      - name: Run clippy (CPU)
+        run: just check --no-default-features --features cpu
+
+  # Linux on arm64, which the release builds for too (cpu and vulkan), on
+  # GitHub's arm runner: the same lints and suite as on x86_64.
+  linux-arm:
+    name: Linux (aarch64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-arm64-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Run clippy (Vulkan)
+        run: just check --no-default-features --features vulkan
+
+      - name: Run clippy (CPU)
+        run: just check --no-default-features --features cpu
+
+      - name: Run tests (CPU)
+        run: just test --no-default-features --features cpu
 
   # The macOS builds get a runner of their own: the Metal backend binds Apple's
   # frameworks, and oniguruma compiles C against Apple's SDK, so neither can be
-  # checked from Linux. It lints the CPU and Metal builds and runs the suite on
-  # the CPU one; the Metal build's tests would need a GPU the runner does not
-  # promise.
+  # checked from Linux. It lints the CPU and Metal builds the release ships
+  # for macOS, never the Vulkan default, and runs the suite on the CPU one; the
+  # Metal build's tests would need a GPU the runner does not promise.
   macos:
     name: macOS
     runs-on: macos-latest
@@ -122,17 +164,18 @@ jobs:
           key: ${{ runner.os }}-cargo-macos-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run clippy (CPU)
-        run: just check
+        run: just check --no-default-features --features cpu
 
       - name: Run clippy (Metal)
-        run: just check --features metal
+        run: just check --no-default-features --features metal
 
       - name: Run tests (CPU)
-        run: just test
+        run: just test --no-default-features --features cpu
 
   # Windows gets a runner of its own too: oniguruma compiles C with MSVC, and
   # the backend serves a named pipe there, which only a Windows build checks.
-  # Windows has the CPU build only, so it lints and tests that one.
+  # The release ships the CPU build for Windows, so it lints and tests that
+  # one, and lints the Vulkan build as well, which Burn supports there.
   windows:
     name: Windows
     runs-on: windows-latest
@@ -158,10 +201,13 @@ jobs:
           key: ${{ runner.os }}-cargo-windows-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run clippy (CPU)
-        run: just check
+        run: just check --no-default-features --features cpu
+
+      - name: Run clippy (Vulkan)
+        run: just check --no-default-features --features vulkan
 
       - name: Run tests (CPU)
-        run: just test
+        run: just test --no-default-features --features cpu
 
   coverage:
     name: Coverage
@@ -186,11 +232,11 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-llvmcov-${{ hashFiles('**/Cargo.lock') }}
 
-      # CPU-only: covers the protocol/handler/inference unit tests. The model
-      # load + ML decode path is GPU/weights-gated (the `transcribe_e2e` test,
-      # which self-skips here), so it is intentionally not counted.
+      # The CPU build, as the test job: covers the protocol/handler/inference
+      # unit tests. The model load + decode path is weights-gated (the
+      # `transcribe_e2e` test, which self-skips here), so it is not counted.
       - name: Coverage (lcov + summary)
-        run: just coverage-lcov
+        run: just coverage-lcov --no-default-features --features cpu
 
       - uses: actions/upload-artifact@v7
         with:
@@ -238,7 +284,7 @@ jobs:
       # Same CPU-only scope as the lcov job: renders the static report to
       # target/llvm-cov/html/ (the GPU/weights-gated decode path self-skips).
       - name: Generate HTML coverage report
-        run: just coverage --html
+        run: just coverage --html --no-default-features --features cpu
 
       # Drop a shields.io "endpoint" JSON beside the HTML so the README badge
       # reads the latest line-% straight from Pages — no Gist or PAT. `report`

@@ -59,12 +59,10 @@ stage *args: (build-release args)
     powershell -NoProfile -Command "$accel = @(.\super-voice-backend-whisper.exe --built-for | Where-Object { $_ }); if ($LASTEXITCODE -or -not $accel) { exit 1 }; $target = rustc --print host-tuple; if ($LASTEXITCODE -or -not $target) { exit 1 }; if ($accel.Count -eq 1) { $accel = $accel[0] }; [ordered]@{ target = $target; accel = $accel } | ConvertTo-Json -Compress | Set-Content -Encoding ascii build.json"
     @echo staged super-voice-backend-whisper.exe. Install this directory in Super Voice with Install manually, Local folder.
 
-# Runs a clippy check — mirrors Super Voice's lint. There, `--all-features
-# --workspace` enables no CUDA (workspace crates have no cuda feature; the GPU
-# backends are out-of-tree), so the equivalent here is a default-feature (CPU)
-# lint, which still covers all of whisper's own code. Run `just check
-# --all-features` locally to additionally lint the candle CUDA backend (needs a
-# CUDA toolkit).
+# Runs a clippy check, with `-D warnings`. Lints the default (Vulkan) build;
+# pass a build's features to lint another, as CI does:
+# `just check --no-default-features --features cpu|metal|cuda|rocm`. CUDA and
+# ROCm need their toolkits.
 check *args:
     cargo clippy --all-targets {{ args }} -- -W clippy::pedantic -D warnings -D unused_must_use
 
@@ -79,14 +77,15 @@ fmt:
 fmt-check:
     cargo fmt --all -- --check
 
-# Run the test suite. Usage: just test [--verbose]
+# Run the test suite. Usage: just test [--verbose]. CI runs it on the CPU build:
+# just test --no-default-features --features cpu
 test *args:
     cargo test --locked {{ args }}
 
 # Run doctests. Unlike the bin-only backends, this crate has a lib target, so
 # `cargo test --doc` has something to run.
-doctest:
-    cargo test --locked --doc
+doctest *args:
+    cargo test --locked --doc {{ args }}
 
 # Measure code coverage (requires cargo-llvm-cov). --remap-path-prefix keeps the
 # report paths relative (src/...), and tests/ is excluded so only product code
@@ -95,8 +94,8 @@ coverage *args:
     cargo llvm-cov --locked --remap-path-prefix --ignore-filename-regex 'tests/' {{ args }}
 
 # Coverage for CI: write lcov.info and print a summary.
-coverage-lcov:
-    cargo llvm-cov --locked --remap-path-prefix --ignore-filename-regex 'tests/' --lcov --output-path lcov.info
+coverage-lcov *args:
+    cargo llvm-cov --locked --remap-path-prefix --ignore-filename-regex 'tests/' --lcov --output-path lcov.info {{ args }}
     cargo llvm-cov report --summary-only --ignore-filename-regex 'tests/'
 
 # Full local CI gate: format, lint, build, test, doctest
