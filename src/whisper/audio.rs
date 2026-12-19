@@ -48,11 +48,11 @@ pub fn mel_filters(n_mels: usize) -> Option<Vec<f32>> {
 }
 
 /// The spectrogram of a clip cut into the 30-second windows the encoder
-/// reads: `(windows, n_mels, CHUNK_FRAMES)`, row-major.
+/// reads: `(count, n_mels, CHUNK_FRAMES)`, row-major.
 #[derive(Debug, Clone)]
 pub struct Windows {
     pub data: Vec<f32>,
-    pub windows: usize,
+    pub count: usize,
     pub n_mels: usize,
 }
 
@@ -85,7 +85,7 @@ pub fn windows(samples: &[f32], filters: &[f32], n_mels: usize) -> Windows {
     }
     Windows {
         data,
-        windows,
+        count: windows,
         n_mels,
     }
 }
@@ -283,7 +283,7 @@ mod tests {
         for (seconds, expected) in [(1, 1), (30, 1), (31, 2), (61, 3)] {
             let samples = vec![0.01f32; seconds * 16_000];
             let w = windows(&samples, &filters, 80);
-            assert_eq!(w.windows, expected, "{seconds} s");
+            assert_eq!(w.count, expected, "{seconds} s");
             assert_eq!(w.data.len(), expected * 80 * CHUNK_FRAMES);
         }
     }

@@ -2,9 +2,8 @@
 # Standalone Whisper subprocess backend. Depends only on third-party crates —
 # no Super Voice code. Its own workspace root, with its own Cargo.lock.
 #
-# Cargo auto-discovers two targets: the `super_voice_backend_whisper` lib from
-# src/lib.rs (used by the tests) and the `super-voice-backend-whisper` bin from
-# src/main.rs (the subprocess entrypoint).
+# A program only, like the other backends: one bin, `super-voice-backend-whisper`
+# from src/main.rs. The tests in tests/ start it and talk to it over `/v1`.
 [package]
   name    = "super-voice-backend-whisper"
   version = "0.4.0"

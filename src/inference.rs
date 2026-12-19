@@ -387,23 +387,16 @@ impl WhisperEngine {
     /// Which weights are blocks is `WHISPER_WEIGHTS`'s (see
     /// [`Precision::parse`]), on a device that runs `burn-kquant`'s kernels.
     ///
+    /// Reports how far it has got into `report` as it goes: the `phase`,
+    /// `step` and `progress` of `GET /v1/status`. A GPU load whose kernels
+    /// this build has not built yet is an initial setup, and its warm-up
+    /// builds them.
+    ///
     /// # Errors
     ///
     /// Returns an error if the model directory is missing expected files, no
     /// device comes up, the config/tokenizer can't be parsed, or weights fail
     /// to load or warm up.
-    pub fn load(model_dir: &Path, model_name: &str, force_cpu: bool) -> Result<Self> {
-        Self::load_reporting(model_dir, model_name, force_cpu, &|_| {})
-    }
-
-    /// [`Self::load`], reporting how far it has got into `report` as it goes:
-    /// the `phase`, `step` and `progress` of `GET /v1/status`. A GPU load
-    /// whose kernels this build has not built yet is an initial setup, and
-    /// its warm-up builds them.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::load`].
     pub fn load_reporting(
         model_dir: &Path,
         model_name: &str,
@@ -565,10 +558,6 @@ impl WhisperEngine {
 
     pub fn device_label(&self) -> &'static str {
         self.device_name
-    }
-
-    pub fn is_english_only(&self) -> bool {
-        self.is_english_only
     }
 
     /// What the scores this engine sends are (`contract-draft.md` 1.3): the
@@ -749,7 +738,7 @@ impl WhisperEngine {
         let mut scored_windows: Vec<Vec<Scored>> = Vec::new();
         let mut resolved: Option<String> = None;
         let mut tokens_decoded = 0;
-        for w in 0..windows.windows {
+        for w in 0..windows.count {
             self.encode(windows.window(w));
             if w == 0 {
                 // The reserved `auto` triggers Whisper's own language
@@ -795,7 +784,7 @@ impl WhisperEngine {
         info!(
             "transcribed {seconds:.1} s of audio in {} window(s), {tokens_decoded} tokens, in \
              {:.0} ms{}",
-            windows.windows,
+            windows.count,
             started.elapsed().as_secs_f64() * 1000.0,
             if scored { ", scored" } else { "" }
         );

@@ -31,9 +31,14 @@ use serde_json::{Value, json};
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 
-use super_voice_backend_whisper::context;
-use super_voice_backend_whisper::inference::{self, Transcript, WhisperEngine, WordsWanted};
-use super_voice_backend_whisper::progress::Report;
+mod context;
+mod inference;
+mod progress;
+mod whisper;
+mod words;
+
+use inference::{Transcript, WhisperEngine, WordsWanted};
+use progress::Report;
 
 /// This backend implements exactly one provider (the model routing class every
 /// one of its models declares). A `/v1/load` naming any other provider is
@@ -716,7 +721,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_reports_progress_only_while_loading() {
-        use super_voice_backend_whisper::progress::{Phase, Step};
+        use crate::progress::{Phase, Step};
 
         let state = test_state();
         let status = || async {

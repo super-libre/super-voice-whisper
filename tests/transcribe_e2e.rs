@@ -11,13 +11,24 @@
 //! Audio defaults to the bundled tests/data/jfk.wav; override with
 //! SUPER_VOICE_TEST_AUDIO=<wav>. Set SUPER_VOICE_TEST_EXPECT=<substr> to assert the
 //! transcription contains a phrase (the bundled clip is the JFK "ask not" line).
+//!
+//! The ignored tests below need none of that: each downloads its model from
+//! Hugging Face into a per-user cache directory on first run, reuses it after,
+//! and loads it on the CPU. Opt in with `cargo test -- --ignored`.
 
 #![allow(clippy::doc_markdown)] // env var names in shell-command doc comment
 
 mod common;
 use common::Backend;
+use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
+
+use reqwest::blocking::Client;
+
+/// The bundled clip: the JFK "ask not" line, 16 kHz mono.
+const JFK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/jfk.wav");
 
 fn read_wav_mono_f32(path: &str) -> (Vec<f32>, u32) {
     let mut reader = hound::WavReader::open(path).expect("open wav");
@@ -117,5 +128,139 @@ async fn auto_detect_real_model() {
     assert!(
         text.to_lowercase().contains("ask not"),
         "auto-detect should transcribe the English clip; got {text:?}"
+    );
+}
+
+/// The backend directory the ignored tests serve: their models are cached in
+/// its `models/<name>`, where the backend loads them from.
+fn cache_backend_dir() -> PathBuf {
+    dirs::cache_dir()
+        .expect("cache dir")
+        .join("super-voice-whisper-test")
+}
+
+/// Download `repo`'s model from Hugging Face into `models/<name>` under
+/// [`cache_backend_dir`], unless it is there already.
+fn ensure_model(name: &str, repo: &str) {
+    let dir = cache_backend_dir().join("models").join(name);
+    fs::create_dir_all(&dir).unwrap();
+    let client = Client::builder()
+        .timeout(Duration::from_mins(10))
+        .build()
+        .unwrap();
+    for file in ["config.json", "tokenizer.json", "model.safetensors"] {
+        let dest = dir.join(file);
+        if dest.exists() && fs::metadata(&dest).unwrap().len() > 0 {
+            continue;
+        }
+        let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
+        eprintln!("downloading {url}");
+        let mut resp = client.get(&url).send().unwrap().error_for_status().unwrap();
+        // Tests sharing a model may download it at once; each writes its own
+        // temporary file, and the last rename wins with identical bytes.
+        let tmp = dir.join(format!(
+            ".{file}.{}.{:?}.tmp",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut out = fs::File::create(&tmp).unwrap();
+        resp.copy_to(&mut out).unwrap();
+        out.flush().unwrap();
+        fs::rename(&tmp, &dest).unwrap();
+    }
+}
+
+/// Spawn the backend on [`cache_backend_dir`] with `repo`'s model downloaded
+/// as `name`, load it on the CPU, and wait until it is ready.
+async fn ready_on_cpu(name: &'static str, repo: &'static str) -> Backend {
+    tokio::task::spawn_blocking(move || ensure_model(name, repo))
+        .await
+        .unwrap();
+    let backend = Backend::spawn(&cache_backend_dir()).await;
+    assert_eq!(backend.load(name, "cpu").await, 202);
+    let status = backend
+        .wait_for_state(&["ready", "error"], Duration::from_mins(10))
+        .await;
+    assert_eq!(status["state"], "ready", "{name} did not load: {status}");
+    backend
+}
+
+/// The transcription of a successful `/v1/transcribe`.
+fn transcription(code: u16, body: &serde_json::Value) -> String {
+    assert_eq!(code, 200, "transcribe failed: {body}");
+    body["transcription"].as_str().unwrap_or("").to_string()
+}
+
+#[tokio::test]
+#[ignore = "pulls ~75 MB of weights and runs CPU inference"]
+async fn transcribes_tiny() {
+    let backend = ready_on_cpu("whisper-tiny", "openai/whisper-tiny").await;
+    let (samples, sr) = read_wav_mono_f32(JFK);
+    let (code, body) = backend.transcribe(&samples, sr).await;
+    let text = transcription(code, &body);
+    eprintln!("tiny: {text:?}");
+    let lower = text.to_lowercase();
+    assert!(!text.trim().is_empty(), "tiny produced empty output");
+    assert!(
+        lower.contains("ask not") || lower.contains("country"),
+        "tiny output should reference the JFK quote; got {text:?}"
+    );
+
+    // A multilingual model has a token for each language it knows, and
+    // refuses one it has none for. `transcribes_tiny_en` sends the same.
+    let (code, body) = backend
+        .transcribe_with_language(&samples, sr, Some("tlh"))
+        .await;
+    assert_eq!(code, 400, "{body}");
+    assert_eq!(body["message"], "unsupported_language");
+}
+
+#[tokio::test]
+#[ignore = "pulls ~75 MB of weights and runs CPU inference"]
+async fn transcribes_tiny_en() {
+    let backend = ready_on_cpu("whisper-tiny.en", "openai/whisper-tiny.en").await;
+    let (samples, sr) = read_wav_mono_f32(JFK);
+    // A `.en` model is English-only: its prompt carries no language token,
+    // so a language no Whisper model knows still transcribes, in English,
+    // where `transcribes_tiny` sees the multilingual model refuse it.
+    let (code, body) = backend
+        .transcribe_with_language(&samples, sr, Some("tlh"))
+        .await;
+    let text = transcription(code, &body);
+    eprintln!("tiny.en: {text:?}");
+    let lower = text.to_lowercase();
+    assert!(!text.trim().is_empty(), "tiny.en produced empty output");
+    assert!(
+        lower.contains("ask not") || lower.contains("country"),
+        "tiny.en output should reference the JFK quote; got {text:?}"
+    );
+}
+
+/// The context steers the decode but is not part of what comes back.
+#[tokio::test]
+#[ignore = "pulls ~75 MB of weights and runs CPU inference"]
+async fn the_context_does_not_leak_into_the_transcript() {
+    let backend = ready_on_cpu("whisper-tiny", "openai/whisper-tiny").await;
+    let (samples, sr) = read_wav_mono_f32(JFK);
+    // Folded into "Kennedy, Americans. A speech to the nation.".
+    let (code, body) = backend
+        .transcribe_with_context(
+            &samples,
+            sr,
+            Some("en"),
+            Some("A speech to the nation."),
+            &["Kennedy", "Americans"],
+        )
+        .await;
+    let text = transcription(code, &body);
+    eprintln!("tiny with context: {text:?}");
+    let lower = text.to_lowercase();
+    assert!(
+        lower.contains("ask not") || lower.contains("country"),
+        "still the JFK quote; got {text:?}"
+    );
+    assert!(
+        !lower.contains("speech to the nation"),
+        "the prompt must not come back as transcript; got {text:?}"
     );
 }
