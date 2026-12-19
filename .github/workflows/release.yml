@@ -130,12 +130,21 @@ jobs:
               runner: macos-latest,
             }
 
-          # Windows, built natively with MSVC and plain cargo. CPU only, as in
-          # the releases before Burn: no GPU build for Windows yet.
+          # Windows, built natively with MSVC and plain cargo: the CPU, as in
+          # the releases before Burn, and Vulkan. Vulkan needs no SDK to build,
+          # and the loader ships with every GPU driver. No CUDA or ROCm build
+          # for Windows yet.
           - {
               target: x86_64-pc-windows-msvc,
               suffix: cpu,
               features: cpu,
+              image: "",
+              runner: windows-latest,
+            }
+          - {
+              target: x86_64-pc-windows-msvc,
+              suffix: vulkan,
+              features: vulkan,
               image: "",
               runner: windows-latest,
             }

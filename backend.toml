@@ -120,12 +120,19 @@
   target = "x86_64-apple-darwin"
   accel  = "cpu"
 
-# Windows. CPU only: no GPU build for Windows yet. The archive holds
-# `super-voice-backend-whisper.exe`, which the daemon finds for the entrypoint.
+# Windows: the CPU, and Vulkan for a GPU. No CUDA or ROCm build for Windows
+# yet. Each archive holds `super-voice-backend-whisper.exe`, which the daemon
+# finds for the entrypoint.
 [[assets.subprocess]]
   file   = "whisper-x86_64-pc-windows-msvc-cpu.tar.gz"
   target = "x86_64-pc-windows-msvc"
   accel  = "cpu"
+
+[[assets.subprocess]]
+  file       = "whisper-x86_64-pc-windows-msvc-vulkan.tar.gz"
+  target     = "x86_64-pc-windows-msvc"
+  accel      = "vulkan"
+  vulkan_api = "1.2"
 
 # Every file is OpenAI's, pinned to the revision of its repository it was
 # checked at and to its sha256, so an edit upstream cannot change what a
