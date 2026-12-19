@@ -1,39 +1,52 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Self-contained Whisper inference on candle + tokenizers. No Super Voice deps.
+//! The engine the `/v1` handlers drive: which device to run on, where the
+//! files are, how a request becomes a prompt, and how the tokens that come
+//! back become a transcript and its words. The model is in
+//! [`crate::whisper`].
 //!
-//! Ported from `reference/in-tree-models/local/whisper/model.rs` with the
-//! Super STT wrappers stripped. Two correctness fixes vs. the reference:
+//! Two choices carried over from the candle backend:
 //!
-//! 1. The decoder prompt is built by model capability — `.en` variants emit
-//!    `[sot, no_timestamps]` (no language or task token), matching OpenAI's
-//!    reference decoder. The original code unconditionally pushed
-//!    `<|transcribe|>`, which produced empty/garbage output for `.en` models.
-//! 2. The temperature-fallback no longer rejects results shorter than 6
-//!    characters; any non-empty decode is accepted.
+//! 1. The decoder prompt is built by model capability — `.en` variants get
+//!    `[sot, no_timestamps]` (no language or task token), as OpenAI's decoder
+//!    builds it.
+//! 2. Any non-empty decode is accepted.
 //!
 //! The user's dictation context, when there is one, is the decoder's previous
 //! text: `<|startofprev|>` and its tokens ahead of the start-of-transcript
 //! sequence, as OpenAI's decoder places an `initial_prompt`. Only the tokens
 //! decoded after that sequence are the transcription.
+//!
+//! Decoding is greedy. The candle backend retried an empty decode at five
+//! temperatures, but chose the argmax at every one, so each retry decoded the
+//! same tokens again: one decode gives the same transcript.
+//!
+//! Audio is read in 30 s windows, the last one padded with silence, as
+//! OpenAI's decoder reads it.
 
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Instant;
 
-use anyhow::{Context, Result};
-use byteorder::{LittleEndian, ReadBytesExt};
-use candle_core::utils::{cuda_is_available, metal_is_available};
-use candle_core::{Device, IndexOp, Tensor};
-use candle_nn::{VarBuilder, ops::softmax};
-use candle_transformers::models::whisper::{self as m, Config, audio};
+use anyhow::{Context, Result, anyhow};
+use burn::prelude::*;
+use burn::tensor::DType;
 use log::{debug, info, warn};
 use tokenizers::Tokenizer;
 
 use crate::context;
+use crate::whisper::audio::{self, CHUNK_FRAMES, SAMPLE_RATE};
+use crate::whisper::config::WhisperConfig;
+use crate::whisper::decode::{Fed, StepDecoder, TOP_K, finish_read, start_read};
+use crate::whisper::model::{Checkpoint, DecoderState};
+use crate::whisper::{self, Precision};
+use crate::words::{self, Scored, TokenBytes, Word};
 
-const SAMPLE_RATE: u32 = 16000;
+const SOT_TOKEN: &str = "<|startoftranscript|>";
+const EOT_TOKEN: &str = "<|endoftext|>";
+const NO_TIMESTAMPS_TOKEN: &str = "<|notimestamps|>";
+const TRANSCRIBE_TOKEN: &str = "<|transcribe|>";
 /// The token that opens the previous text a decode is conditioned on.
 const STARTOFPREV_TOKEN: &str = "<|startofprev|>";
-const MEL_FILTERS_80: &[u8] = include_bytes!("data/melfilters.bytes");
 
 /// ISO codes Whisper multilingual models can emit. Used to restrict the
 /// language-detection logits to `<|lang|>` tokens; mirrors the model card and
@@ -48,11 +61,133 @@ const WHISPER_LANGS: &[&str] = &[
     "ha", "ba", "jw", "su", "yue",
 ];
 
+/// The recipe part of the scorer id (`contract-draft.md` 1.3).
+const RECIPE: &str = "token_min";
+
+/// Where CubeCL keeps compiled kernels and the loader its blocks, when the
+/// daemon grants a place.
+static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// What a request asks for besides the transcript (`options.words`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WordsWanted {
+    #[default]
+    None,
+    Scores,
+    Alternatives,
+}
+
+impl WordsWanted {
+    /// The wire value: `none`, `scores` or `alternatives`; anything else is
+    /// none, as an option this backend does not know.
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "scores" => Self::Scores,
+            "alternatives" => Self::Alternatives,
+            _ => Self::None,
+        }
+    }
+}
+
+/// A transcription and, when asked for and traceable, its words.
+#[derive(Debug, Clone, Default)]
+pub struct Transcript {
+    pub text: String,
+    /// The scorer id that says what the scores are, and the words.
+    pub words: Option<(String, Vec<Word>)>,
+}
+
+/// Configure CubeCL: where it keeps compiled kernels, and which stream the
+/// work runs on. Must run before the first device is created.
+///
+/// CubeCL compiles every kernel it meets at runtime and keeps them on disk so
+/// only the first run of a build pays; left to itself it writes under
+/// `$HOME`. It also gives every thread a stream with memory pools of its own,
+/// and transcriptions run on tokio's blocking pool, whose idle threads exit:
+/// one stream for everything keeps one set of pools.
+pub fn configure_cubecl(cache_dir: Option<&Path>) {
+    use burn::cubecl::config::{CacheConfig, CubeClRuntimeConfig, RuntimeConfig, StreamPolicy};
+
+    let mut config = CubeClRuntimeConfig::from_current_dir().override_from_env();
+    config.compilation.cache = true;
+    if let Some(dir) = cache_dir {
+        config.environment.path = CacheConfig::Directory(dir.to_path_buf());
+        let _ = CACHE_DIR.set(dir.to_path_buf());
+    }
+    config.streaming.policy = StreamPolicy::Single;
+    if !CubeClRuntimeConfig::try_set(config) {
+        warn!("the CubeCL configuration was already read; it keeps its defaults");
+    }
+}
+
+/// The GPU this build was compiled for, and its name, when it has one.
+#[allow(unreachable_code)]
+fn gpu_device() -> Option<(Device, &'static str)> {
+    #[cfg(feature = "cuda")]
+    return Some((Device::cuda(0), "cuda"));
+    #[cfg(all(not(feature = "cuda"), feature = "rocm"))]
+    return Some((Device::rocm(0), "rocm"));
+    #[cfg(all(not(feature = "cuda"), not(feature = "rocm"), feature = "vulkan"))]
+    return Some((
+        Device::vulkan(burn::prelude::DeviceKind::DefaultDevice),
+        "vulkan",
+    ));
+    #[cfg(all(
+        not(feature = "cuda"),
+        not(feature = "rocm"),
+        not(feature = "vulkan"),
+        feature = "metal"
+    ))]
+    return Some((Device::metal(), "metal"));
+    None
+}
+
+/// The CPU device, when this build carries one.
+#[allow(unreachable_code)]
+fn cpu_device() -> Option<Device> {
+    #[cfg(feature = "cpu")]
+    return Some(Device::flex());
+    None
+}
+
+/// Whether `device` comes up: a first operation on it, a panic caught.
+fn device_works(device: &Device) -> bool {
+    let device = device.clone();
+    std::panic::catch_unwind(move || {
+        Tensor::<1>::from_data([1.0f32, 2.0], &device)
+            .sum()
+            .into_scalar::<f32>()
+    })
+    .is_ok_and(|sum| (sum - 3.0).abs() < 1e-6)
+}
+
+/// Picks the device a model loads on: the build's GPU unless the load asks
+/// for the CPU or the GPU does not come up, then the CPU where the build has
+/// one.
+fn select_device(force_cpu: bool) -> Result<(Device, &'static str)> {
+    if !force_cpu && let Some((device, name)) = gpu_device() {
+        if device_works(&device) {
+            info!("Whisper: using {name}");
+            return Ok((device, name));
+        }
+        warn!("Whisper: the {name} device did not come up; trying the CPU");
+    }
+    let device = cpu_device().ok_or_else(|| anyhow!("this build has no CPU device"))?;
+    info!("Whisper: using the CPU");
+    Ok((device, "cpu"))
+}
+
 pub struct WhisperEngine {
-    model: m::model::Whisper,
+    model: Checkpoint,
+    steps: StepDecoder,
     tokenizer: Tokenizer,
+    token_bytes: TokenBytes,
     device: Device,
-    config: Config,
+    device_name: &'static str,
+    dtype: DType,
+    config: WhisperConfig,
+    precision: Precision,
     mel_filters: Vec<f32>,
     sot_token: u32,
     startofprev_token: u32,
@@ -65,70 +200,68 @@ pub struct WhisperEngine {
     language_token_ids: Vec<u32>,
 }
 
+/// The float type and the precision of the weights on `device`: f16 on a GPU
+/// that has it, and blocks where `burn-kquant` runs.
+fn weights_for(device: &Device, device_name: &str) -> Result<(DType, Precision)> {
+    let dtype = if device_name != "cpu" && device.supports_dtype(DType::F16) {
+        DType::F16
+    } else {
+        DType::F32
+    };
+    let precision = if burn_kquant::available(device) {
+        Precision::from_env().map_err(anyhow::Error::msg)?
+    } else {
+        Precision::DENSE
+    };
+    Ok((dtype, precision))
+}
+
 impl WhisperEngine {
     /// Load a Whisper model from a directory containing `config.json`,
-    /// `tokenizer.json`, and `model.safetensors`. `model_name` is the wire name
-    /// from the load request (e.g. `whisper-tiny.en`); a `.en` suffix marks
-    /// the variant as English-only. We can't read this from the HF tokenizer:
-    /// `openai/whisper-*.en` keeps the `<|en|>` token in `tokenizer.json` even
-    /// though the model was trained never to emit it.
+    /// `tokenizer.json`, and `model.safetensors` (and `generation_config.json`
+    /// where `config.json` names no suppressed tokens), then warm it up.
+    /// `model_name` is the wire name from the load request (e.g.
+    /// `whisper-tiny.en`); a `.en` suffix marks the variant as English-only.
+    /// We can't read this from the HF tokenizer: `openai/whisper-*.en` keeps
+    /// the `<|en|>` token in `tokenizer.json` even though the model was trained
+    /// never to emit it.
+    ///
+    /// Which weights are blocks is `WHISPER_WEIGHTS`'s (see
+    /// [`Precision::parse`]), on a device that runs `burn-kquant`'s kernels.
     ///
     /// # Errors
     ///
-    /// Returns an error if the model directory is missing expected files, the
-    /// requested device cannot be initialized, the config/tokenizer can't be
-    /// parsed, or weights fail to load.
+    /// Returns an error if the model directory is missing expected files, no
+    /// device comes up, the config/tokenizer can't be parsed, or weights fail
+    /// to load or warm up.
     pub fn load(model_dir: &Path, model_name: &str, force_cpu: bool) -> Result<Self> {
+        let started = Instant::now();
         let files = resolve_files(model_dir)?;
         let is_english_only = is_english_only_model(model_name);
+        let config = WhisperConfig::read(model_dir)?;
+        let mel_filters = audio::mel_filters(config.num_mel_bins).ok_or_else(|| {
+            anyhow!(
+                "unsupported num_mel_bins {}; Whisper uses 80 or 128",
+                config.num_mel_bins
+            )
+        })?;
 
-        let device = select_device(force_cpu)?;
-
-        let config_str = std::fs::read_to_string(&files.config)
-            .with_context(|| format!("read {}", files.config.display()))?;
-        let config: Config = serde_json::from_str(&config_str).context("parse config.json")?;
-
-        let tokenizer = Tokenizer::from_file(&files.tokenizer)
-            .map_err(|e| anyhow::anyhow!("load tokenizer: {e}"))?;
-
-        // Only 80-bin filters are bundled; 128 is large-v3 territory and out of
-        // scope for this backend.
-        let mel_bytes = match config.num_mel_bins {
-            80 => MEL_FILTERS_80,
-            n => anyhow::bail!("unsupported num_mel_bins {n}; this backend bundles 80 only"),
+        let tokenizer =
+            Tokenizer::from_file(&files.tokenizer).map_err(|e| anyhow!("load tokenizer: {e}"))?;
+        let token = |name: &str| {
+            tokenizer
+                .token_to_id(name)
+                .ok_or_else(|| anyhow!("missing {name} token"))
         };
-        let mut mel_filters = vec![0f32; mel_bytes.len() / 4];
-        Cursor::new(mel_bytes).read_f32_into::<LittleEndian>(&mut mel_filters)?;
-
-        let vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(&[&files.weights], m::DTYPE, &device)
-                .context("load model weights")?
-        };
-        let model = m::model::Whisper::load(&vb, config.clone()).context("build Whisper model")?;
-
-        let sot_token = tokenizer
-            .token_to_id(m::SOT_TOKEN)
-            .ok_or_else(|| anyhow::anyhow!("missing sot token"))?;
-        let eot_token = tokenizer
-            .token_to_id(m::EOT_TOKEN)
-            .ok_or_else(|| anyhow::anyhow!("missing eot token"))?;
-        let no_timestamps_token = tokenizer
-            .token_to_id(m::NO_TIMESTAMPS_TOKEN)
-            .ok_or_else(|| anyhow::anyhow!("missing no_timestamps token"))?;
-        let startofprev_token = tokenizer
-            .token_to_id(STARTOFPREV_TOKEN)
-            .ok_or_else(|| anyhow::anyhow!("missing startofprev token"))?;
-
+        let sot_token = token(SOT_TOKEN)?;
+        let eot_token = token(EOT_TOKEN)?;
+        let no_timestamps_token = token(NO_TIMESTAMPS_TOKEN)?;
+        let startofprev_token = token(STARTOFPREV_TOKEN)?;
         let transcribe_token = if is_english_only {
             None
         } else {
-            Some(
-                tokenizer
-                    .token_to_id(m::TRANSCRIBE_TOKEN)
-                    .ok_or_else(|| anyhow::anyhow!("missing transcribe token"))?,
-            )
+            Some(token(TRANSCRIBE_TOKEN)?)
         };
-
         // Precompute the language-token ids once so `auto` detection can mask
         // the decoder logits to just `<|lang|>` candidates.
         let language_token_ids = if is_english_only {
@@ -139,13 +272,48 @@ impl WhisperEngine {
                 .filter_map(|c| tokenizer.token_to_id(&format!("<|{c}|>")))
                 .collect()
         };
+        // Every token from `<|endoftext|>` on is special.
+        let token_bytes = TokenBytes::new(&tokenizer, eot_token);
 
-        info!("Whisper model loaded on {device:?} (english_only={is_english_only})");
-        Ok(Self {
+        let (device, device_name) = select_device(force_cpu)?;
+        let (dtype, precision) = weights_for(&device, device_name)?;
+        let cache_dir = CACHE_DIR.get().map(PathBuf::as_path);
+        let model = whisper::load(
+            &config,
+            &files.weights,
+            precision,
+            dtype,
+            cache_dir,
+            &device,
+        )
+        .map_err(anyhow::Error::msg)
+        .context("load model weights")?;
+        let (blocks, projections) = model.blocks_count();
+        info!(
+            "Whisper model read in {:.1} s on {device_name} ({dtype:?}, {}: {blocks} of \
+             {projections} projections and {} head as blocks; english_only={is_english_only})",
+            started.elapsed().as_secs_f32(),
+            precision.tag(),
+            if model.head_is_blocks() { "the" } else { "no" },
+        );
+        let chooser =
+            whisper::decode::Chooser::new(config.vocab_size, &config.suppress_tokens, &device);
+        let steps = StepDecoder::new(
+            &model.model.decoder,
+            chooser,
+            DecoderState::new(&config, dtype, &device),
+            &device,
+        );
+        let mut engine = Self {
             model,
+            steps,
             tokenizer,
+            token_bytes,
             device,
+            device_name,
+            dtype,
             config,
+            precision,
             mel_filters,
             sot_token,
             startofprev_token,
@@ -154,24 +322,60 @@ impl WhisperEngine {
             no_timestamps_token,
             is_english_only,
             language_token_ids,
-        })
+        };
+        let warm = Instant::now();
+        engine.warm_up().context("warming up")?;
+        info!(
+            "Whisper warmed up in {:.1} s ({} steps captured); loaded in {:.1} s",
+            warm.elapsed().as_secs_f32(),
+            engine.steps.captures(),
+            started.elapsed().as_secs_f32()
+        );
+        Ok(engine)
     }
 
     pub fn device_label(&self) -> &'static str {
-        match &self.device {
-            Device::Cpu => "cpu",
-            Device::Cuda(_) => "cuda",
-            Device::Metal(_) => "metal",
-        }
+        self.device_name
     }
 
     pub fn is_english_only(&self) -> bool {
         self.is_english_only
     }
 
-    /// One-shot transcription. Runs segmented decoding and returns the joined
-    /// transcription. `context` is the user's dictation context, folded by
-    /// [`context::fold`]; empty for none.
+    /// What the scores this engine sends are (`contract-draft.md` 1.3): the
+    /// weights build, then the recipe.
+    pub fn scorer(&self) -> String {
+        format!("{}.{RECIPE}", self.precision.weights_id(self.dtype))
+    }
+
+    /// Compiles, tunes and captures what a transcription runs, so that no
+    /// request pays for it: the encoder over a window, a prompt, and a step,
+    /// scored and not, at every depth of the cache. The steps write keys and
+    /// values past the prompt, which a request's own steps overwrite before
+    /// they read them.
+    fn warm_up(&mut self) -> Result<()> {
+        let silence = vec![0f32; SAMPLE_RATE as usize];
+        let windows = audio::windows(&silence, &self.mel_filters, self.config.num_mel_bins);
+        self.encode(windows.window(0));
+        let prompt = self.sequence(&[], Some("en"))?;
+        let capacity = self.steps.capacity();
+        for scored in [false, true] {
+            let first = self.prompt(&prompt, scored)?;
+            let mut depth = whisper::decode::MIN_DEPTH.min(capacity);
+            loop {
+                let next = self.steps.enqueue(depth - 1, Fed::Host(first), scored);
+                finish_read(start_read(next)).map_err(anyhow::Error::msg)?;
+                if depth >= capacity {
+                    break;
+                }
+                depth = (depth * 2).min(capacity);
+            }
+        }
+        Ok(())
+    }
+
+    /// One-shot transcription. `context` is the user's dictation context,
+    /// folded by [`context::fold`]; empty for none.
     ///
     /// # Errors
     ///
@@ -182,61 +386,111 @@ impl WhisperEngine {
         sample_rate: u32,
         language: Option<&str>,
         context: &str,
-    ) -> Result<String> {
-        self.transcribe_streaming(audio_data, sample_rate, language, context, |_| {})
+        words: WordsWanted,
+    ) -> Result<Transcript> {
+        self.transcribe_streaming(audio_data, sample_rate, language, context, words, |_| {})
     }
 
     /// Streaming variant — `on_segment` is called with the accumulated
-    /// transcription after each 30 s segment finishes decoding. Returns the
-    /// final transcription.
+    /// transcription after each 30 s window finishes decoding. Returns the
+    /// final transcription, with its words when `words` asks for them.
     ///
     /// # Errors
     ///
-    /// Returns an error if mel extraction or decoding fails, if the context
-    /// does not tokenize, or — for multilingual models — if `language` is not
-    /// a known whisper code.
+    /// Returns an error if decoding fails, if the context does not tokenize,
+    /// or — for multilingual models — if `language` is not a known whisper
+    /// code.
     pub fn transcribe_streaming<F: FnMut(&str)>(
         &mut self,
         audio_data: &[f32],
         sample_rate: u32,
         language: Option<&str>,
         context: &str,
+        words: WordsWanted,
         mut on_segment: F,
-    ) -> Result<String> {
+    ) -> Result<Transcript> {
+        let started = Instant::now();
         debug!(
             "transcribe: {} samples @ {sample_rate} Hz",
             audio_data.len()
         );
-
         if sample_rate != SAMPLE_RATE {
             warn!(
                 "Whisper expects {SAMPLE_RATE} Hz; got {sample_rate} Hz (daemon should resample)"
             );
         }
+        let windows = audio::windows(audio_data, &self.mel_filters, self.config.num_mel_bins);
+        let scored = words != WordsWanted::None;
+        let previous = self.prompt_tokens(context)?;
 
-        let mel = audio::pcm_to_mel(&self.config, audio_data, &self.mel_filters);
-        let mel_len = mel.len();
-        let mel = Tensor::from_vec(
-            mel,
-            (
-                1,
-                self.config.num_mel_bins,
-                mel_len / self.config.num_mel_bins,
-            ),
-            &self.device,
-        )
-        .context("build mel tensor")?;
+        let mut texts: Vec<String> = Vec::new();
+        let mut scored_windows: Vec<Vec<Scored>> = Vec::new();
+        let mut resolved: Option<String> = None;
+        let mut tokens_decoded = 0;
+        for w in 0..windows.windows {
+            self.encode(windows.window(w));
+            if w == 0 {
+                // The reserved `auto` triggers Whisper's own language
+                // detection, once for the whole utterance, on its first
+                // window; a `.en` model has no language to choose, so it
+                // ignores the request and runs in English.
+                resolved = match language {
+                    Some("auto") if !self.is_english_only => Some(self.detect_language()?),
+                    Some("auto") => None,
+                    other => other.map(str::to_string),
+                };
+            }
+            let prompt = self.sequence(&previous, resolved.as_deref())?;
+            let (tokens, choices) = self.decode(&prompt, scored)?;
+            tokens_decoded += tokens.len();
+            let text = self
+                .tokenizer
+                .decode(&tokens, true)
+                .map_err(|e| anyhow!("tokenizer decode: {e}"))?;
+            let text = text.trim_start().to_string();
+            if scored {
+                scored_windows.push(choices);
+            }
+            if !text.trim().is_empty() {
+                texts.push(text);
+                on_segment(texts.join(" ").trim());
+            }
+        }
+        let text = texts.join(" ").trim().to_string();
+        let words = scored
+            .then(|| words::words(&text, &scored_windows, &self.token_bytes))
+            .flatten()
+            .map(|mut list| {
+                if words != WordsWanted::Alternatives {
+                    for word in &mut list {
+                        word.alternatives.clear();
+                    }
+                }
+                (self.scorer(), list)
+            });
+        #[allow(clippy::cast_precision_loss)]
+        let seconds = audio_data.len() as f32 / SAMPLE_RATE as f32;
+        info!(
+            "transcribed {seconds:.1} s of audio in {} window(s), {tokens_decoded} tokens, in \
+             {:.0} ms{}",
+            windows.windows,
+            started.elapsed().as_secs_f64() * 1000.0,
+            if scored { ", scored" } else { "" }
+        );
+        Ok(Transcript { text, words })
+    }
 
-        // The reserved `auto` triggers Whisper's own language detection, once
-        // for the whole utterance; a `.en` model has no language to choose, so
-        // it ignores the request and runs in English.
-        let resolved = match language {
-            Some("auto") if !self.is_english_only => Some(self.detect_language(&mel)?),
-            Some("auto") => None,
-            other => other.map(str::to_string),
-        };
-        let prompt = self.prompt_tokens(context)?;
-        self.run_segmented(&mel, resolved.as_deref(), &prompt, &mut on_segment)
+    /// Runs the encoder over one window, `(num_mel_bins, CHUNK_FRAMES)`, and
+    /// hands its frames to the decoder's attention.
+    fn encode(&mut self, window: &[f32]) {
+        let mel = Tensor::<3>::from_data(
+            TensorData::new(window.to_vec(), [1, self.config.num_mel_bins, CHUNK_FRAMES]),
+            (&self.device, self.dtype),
+        );
+        let audio = self.model.model.encoder.forward(mel);
+        let decoder = &self.model.model.decoder;
+        self.steps
+            .with_state(|state| decoder.attend_to(&audio, state));
     }
 
     /// The dictation context as the tokens that follow `<|startofprev|>`.
@@ -256,99 +510,64 @@ impl WhisperEngine {
         let encoding = self
             .tokenizer
             .encode(format!(" {kept}"), false)
-            .map_err(|e| anyhow::anyhow!("tokenizing the dictation context: {e}"))?;
+            .map_err(|e| anyhow!("tokenizing the dictation context: {e}"))?;
         let mut ids = encoding.get_ids().to_vec();
         ids.truncate(max);
         debug!("prompting with {} tokens of dictation context", ids.len());
         Ok(ids)
     }
 
-    fn run_segmented<F: FnMut(&str)>(
-        &mut self,
-        mel: &Tensor,
-        language: Option<&str>,
-        prompt: &[u32],
-        on_segment: &mut F,
-    ) -> Result<String> {
-        let (_, _, content_frames) = mel.dims3()?;
-        let mut seek = 0;
-        let mut segments: Vec<String> = Vec::new();
-        let n_frames = 3000;
-
-        while seek < content_frames {
-            let segment_size = usize::min(content_frames - seek, n_frames);
-            let mel_segment = mel.narrow(2, seek, segment_size)?;
-
-            let segment_text = self.decode_with_fallback(&mel_segment, language, prompt)?;
-            if !segment_text.trim().is_empty() {
-                segments.push(segment_text);
-                let joined = segments.join(" ").trim().to_string();
-                on_segment(&joined);
-            }
-            seek += segment_size;
+    /// The decoder's prompt: the previous text, when there is one, then the
+    /// start-of-transcript sequence.
+    fn sequence(&self, previous: &[u32], language: Option<&str>) -> Result<Vec<u32>> {
+        let mut tokens = Vec::with_capacity(previous.len() + 5);
+        if !previous.is_empty() {
+            tokens.push(self.startofprev_token);
+            tokens.extend_from_slice(previous);
         }
-
-        Ok(segments.join(" ").trim().to_string())
-    }
-
-    fn decode_with_fallback(
-        &mut self,
-        mel_segment: &Tensor,
-        language: Option<&str>,
-        prompt: &[u32],
-    ) -> Result<String> {
-        let temperatures = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
-        let mut last_err: Option<anyhow::Error> = None;
-
-        for &t in &temperatures {
-            match self.decode_simple(mel_segment, t, language, prompt) {
-                Ok(result) if !result.trim().is_empty() => return Ok(result),
-                Ok(_) => {}
-                Err(e) => last_err = Some(e),
-            }
+        tokens.push(self.sot_token);
+        if !self.is_english_only {
+            let lang_code = language.unwrap_or("en");
+            let lang_id = self
+                .tokenizer
+                .token_to_id(&format!("<|{lang_code}|>"))
+                .ok_or_else(|| anyhow!("unsupported_language"))?;
+            tokens.push(lang_id);
+            tokens.push(
+                self.transcribe_token
+                    .expect("multilingual model has transcribe_token"),
+            );
         }
-
-        if let Some(err) = last_err {
-            Err(err)
-        } else {
-            Ok(String::new())
-        }
+        tokens.push(self.no_timestamps_token);
+        Ok(tokens)
     }
 
     /// Detect the spoken language by predicting the `<|lang|>` token from the
-    /// first ≤30 s of audio, restricted to known Whisper language tokens.
+    /// window last encoded, restricted to known Whisper language tokens.
     /// Returns the bare ISO code (e.g. `es`). Multilingual models only.
-    fn detect_language(&mut self, mel: &Tensor) -> Result<String> {
-        let (_, _, frames) = mel.dims3()?;
-        let seg = mel.narrow(2, 0, frames.min(3000))?;
-        let audio_features = self.model.encoder.forward(&seg, true)?;
-        let sot = Tensor::new(&[self.sot_token], &self.device)?.unsqueeze(0)?;
-        let ys = self.model.decoder.forward(&sot, &audio_features, true)?;
-        let (_, seq_len, _) = ys.dims3()?;
+    fn detect_language(&mut self) -> Result<String> {
+        let decoder = &self.model.model.decoder;
+        let (sot, device) = (self.sot_token, self.device.clone());
         let logits = self
-            .model
-            .decoder
-            .final_linear(&ys.i((..1, seq_len - 1..))?)?
-            .i(0)?
-            .i(0)?;
-        // Mask everything except the `<|lang|>` candidates, then take the argmax.
-        let mut mask = vec![f32::NEG_INFINITY; self.config.vocab_size];
-        for &id in &self.language_token_ids {
-            if let Some(slot) = mask.get_mut(id as usize) {
-                *slot = 0.0;
-            }
-        }
-        let masked = logits.broadcast_add(&Tensor::new(mask.as_slice(), &self.device)?)?;
-        let scores: Vec<f32> = masked.to_vec1()?;
-        let best = scores
+            .steps
+            .with_state(|state| decoder.prompt(&[sot], state, &device));
+        let scores: Vec<f32> = logits
+            .try_into_data()
+            .map_err(|e| anyhow!("reading the language logits: {e}"))?
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .map_err(|e| anyhow!("reading the language logits: {e:?}"))?;
+        let best = self
+            .language_token_ids
             .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.total_cmp(b))
-            .map(|(i, _)| u32::try_from(i).unwrap())
-            .ok_or_else(|| anyhow::anyhow!("language detection produced no token"))?;
-        let token = self.tokenizer.id_to_token(best).ok_or_else(|| {
-            anyhow::anyhow!("detected language token {best} missing from tokenizer")
-        })?;
+            .copied()
+            .filter(|&id| (id as usize) < scores.len())
+            .max_by(|&a, &b| scores[a as usize].total_cmp(&scores[b as usize]))
+            .ok_or_else(|| anyhow!("language detection produced no token"))?;
+        let token = self
+            .tokenizer
+            .id_to_token(best)
+            .ok_or_else(|| anyhow!("detected language token {best} missing from tokenizer"))?;
         let code = token
             .trim_start_matches("<|")
             .trim_end_matches("|>")
@@ -357,131 +576,91 @@ impl WhisperEngine {
         Ok(code)
     }
 
-    /// Decode one segment. A non-empty `prompt` goes ahead of the
-    /// start-of-transcript sequence as the previous text, and is not part of
-    /// what is returned.
-    fn decode_simple(
-        &mut self,
-        mel: &Tensor,
-        temperature: f64,
-        language: Option<&str>,
-        prompt: &[u32],
-    ) -> Result<String> {
-        let audio_features = self.model.encoder.forward(mel, true)?;
+    /// Runs `prompt` from position 0 and returns the token it chooses; its
+    /// scores row, when `scored`, is kept at the prompt's last position.
+    fn prompt(&mut self, prompt: &[u32], scored: bool) -> Result<u32> {
+        let decoder = &self.model.model.decoder;
+        let device = self.device.clone();
+        let logits = self
+            .steps
+            .with_state(|state| decoder.prompt(prompt, state, &device));
+        let (token, row) = self.steps.chooser().choose(logits, scored);
+        if let Some(row) = row {
+            self.steps.write_scores(prompt.len() - 1, row);
+        }
+        finish_read(start_read(token)).map_err(anyhow::Error::msg)
+    }
 
-        let suppress_tokens: Vec<f32> = (0..u32::try_from(self.config.vocab_size).unwrap())
-            .map(|i| {
-                if self.config.suppress_tokens.contains(&i) {
-                    f32::NEG_INFINITY
-                } else {
-                    0f32
+    /// Decodes the window last encoded after `prompt`: the tokens chosen, up
+    /// to and with the end of text, and when `scored` what each one's choice
+    /// scored.
+    fn decode(&mut self, prompt: &[u32], scored: bool) -> Result<(Vec<u32>, Vec<Scored>)> {
+        let len = prompt.len();
+        let capacity = self.steps.capacity();
+        anyhow::ensure!(len < capacity, "a prompt of {len} tokens fills the decoder");
+        // The transcription gets half the decoder's context, as OpenAI's
+        // decoder gives it, and never more than is left.
+        let max_tokens = (self.config.max_target_positions / 2).min(capacity - len);
+        let mut tokens = vec![self.prompt(prompt, scored)?];
+        // The step already running at the next position, fed the choice the
+        // last one left on the device, and the choice it leaves there.
+        let mut ahead: Option<Tensor<1, Int>> = None;
+        while tokens.len() < max_tokens {
+            let last = *tokens.last().expect("the first token");
+            if last == self.eot_token {
+                break;
+            }
+            let pos = len + tokens.len() - 1;
+            let next = match ahead.take() {
+                Some(next) => next,
+                None => self.steps.enqueue(pos, Fed::Host(last), scored),
+            };
+            // Read before the next step is queued: that step writes the same
+            // output buffer, and the copy runs in stream order.
+            let read = start_read(next.clone());
+            // The step after is queued before the host knows what this one
+            // chose, so the device never waits on the round trip. It is wasted
+            // when the choice ends the transcript.
+            if tokens.len() + 1 < max_tokens {
+                ahead = Some(self.steps.enqueue(pos + 1, Fed::Device(next), scored));
+            }
+            tokens.push(finish_read(read).map_err(anyhow::Error::msg)?);
+        }
+        if !scored {
+            return Ok((tokens, Vec::new()));
+        }
+        let table = self
+            .steps
+            .read_scores(len - 1, tokens.len())
+            .map_err(anyhow::Error::msg)?;
+        let choices = tokens
+            .iter()
+            .zip(table.as_chunks::<{ 2 * TOP_K }>().0)
+            .map(|(&id, row)| {
+                let (probs, ids) = row.split_at(TOP_K);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let ids: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
+                if ids[0] != id {
+                    warn!("a scores row is not its token's; its words will not trace");
+                }
+                Scored {
+                    id,
+                    prob: probs[0],
+                    alternatives: ids[1..]
+                        .iter()
+                        .copied()
+                        .zip(probs[1..].iter().copied())
+                        .collect(),
                 }
             })
             .collect();
-        let suppress_tokens_tensor = Tensor::new(suppress_tokens.as_slice(), &self.device)?;
-
-        let sample_len = self.config.max_target_positions / 2;
-        let mut tokens = Vec::with_capacity(prompt.len() + 5 + sample_len);
-        if !prompt.is_empty() {
-            tokens.push(self.startofprev_token);
-            tokens.extend_from_slice(prompt);
-        }
-        tokens.push(self.sot_token);
-
-        if !self.is_english_only {
-            let lang_code = language.unwrap_or("en");
-            let lang_tok = format!("<|{lang_code}|>");
-            let lang_id = self
-                .tokenizer
-                .token_to_id(&lang_tok)
-                .ok_or_else(|| anyhow::anyhow!("unsupported_language"))?;
-            tokens.push(lang_id);
-            tokens.push(
-                self.transcribe_token
-                    .expect("multilingual model has transcribe_token"),
-            );
-        }
-        tokens.push(self.no_timestamps_token);
-        let transcript_start = tokens.len();
-
-        for i in 0..sample_len {
-            let tokens_t = Tensor::new(tokens.as_slice(), mel.device())?.unsqueeze(0)?;
-            let ys = self
-                .model
-                .decoder
-                .forward(&tokens_t, &audio_features, i == 0)?;
-
-            let (_, seq_len, _) = ys.dims3()?;
-            let logits = self
-                .model
-                .decoder
-                .final_linear(&ys.i((..1, seq_len - 1..))?)?
-                .i(0)?
-                .i(0)?;
-            let logits = logits.broadcast_add(&suppress_tokens_tensor)?;
-
-            let next_token = if temperature > 0f64 {
-                let prs = softmax(&(&logits / temperature)?, 0)?;
-                let v: Vec<f32> = prs.to_vec1()?;
-                v.iter()
-                    .enumerate()
-                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                    .map(|(i, _)| u32::try_from(i).unwrap())
-                    .unwrap()
-            } else {
-                let v: Vec<f32> = logits.to_vec1()?;
-                v.iter()
-                    .enumerate()
-                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                    .map(|(i, _)| u32::try_from(i).unwrap())
-                    .unwrap()
-            };
-
-            tokens.push(next_token);
-            if next_token == self.eot_token || tokens.len() > self.config.max_target_positions {
-                break;
-            }
-        }
-
-        let text = self
-            .tokenizer
-            .decode(&tokens[transcript_start..], true)
-            .map_err(|e| anyhow::anyhow!("tokenizer decode: {e}"))?;
-        Ok(text.trim_start().to_string())
+        Ok((tokens, choices))
     }
 }
 
 struct ModelFiles {
-    config: PathBuf,
     tokenizer: PathBuf,
     weights: PathBuf,
-}
-
-/// Picks the device a model loads on: CUDA when this is a CUDA build and a GPU
-/// is present, Metal when this is a Metal build, and the CPU otherwise or when
-/// the load asked for it. A Mac without a usable Metal device (a VM, say)
-/// falls back to the CPU rather than failing the load.
-fn select_device(force_cpu: bool) -> Result<Device> {
-    if force_cpu {
-        info!("Whisper: using CPU (forced)");
-        return Ok(Device::Cpu);
-    }
-    if cuda_is_available() {
-        info!("Whisper: using CUDA device");
-        return Device::new_cuda(0).context("Failed to create CUDA device");
-    }
-    if metal_is_available() {
-        match Device::new_metal(0) {
-            Ok(device) => {
-                info!("Whisper: using Metal device");
-                return Ok(device);
-            }
-            Err(e) => warn!("Whisper: Metal device unavailable ({e}); using CPU"),
-        }
-    } else {
-        info!("Whisper: using CPU (no GPU available)");
-    }
-    Ok(Device::Cpu)
 }
 
 fn resolve_files(dir: &Path) -> Result<ModelFiles> {
@@ -503,11 +682,7 @@ fn resolve_files(dir: &Path) -> Result<ModelFiles> {
         "model.safetensors not found in {}",
         dir.display()
     );
-    Ok(ModelFiles {
-        config,
-        tokenizer,
-        weights,
-    })
+    Ok(ModelFiles { tokenizer, weights })
 }
 
 /// `.en` is a stable suffix on every OpenAI English-only variant
@@ -527,27 +702,20 @@ mod tests {
         assert!(is_english_only_model("whisper-base.en"));
         assert!(is_english_only_model("whisper-medium.en"));
         assert!(!is_english_only_model("whisper-tiny"));
-        assert!(!is_english_only_model("whisper-large"));
+        assert!(!is_english_only_model("whisper-large-v3-turbo"));
         // Case-sensitive: only a lowercase `.en` marks english-only.
         assert!(!is_english_only_model("whisper-tiny.EN"));
     }
 
     #[test]
-    fn mel_filters_blob_is_well_formed() {
-        // 80-bin filters: 80 × 201 = 16080 f32 = 64320 bytes. A truncated or
-        // mis-vendored blob (wrong length / not 4-byte aligned) fails here in CI
-        // rather than at GPU load time.
-        assert_eq!(MEL_FILTERS_80.len() % 4, 0, "blob must be 4-byte aligned");
-        assert_eq!(MEL_FILTERS_80.len(), 64320);
-        let count = MEL_FILTERS_80.len() / 4;
-        assert_eq!(count, 16080);
-        assert_eq!(count % 80, 0, "must be a whole number of 80-bin filters");
-        // Decodes cleanly as little-endian f32.
-        let mut filters = vec![0f32; count];
-        Cursor::new(MEL_FILTERS_80)
-            .read_f32_into::<LittleEndian>(&mut filters)
-            .unwrap();
-        assert_eq!(filters.len(), 16080);
+    fn words_wanted_reads_the_wire_values() {
+        assert_eq!(WordsWanted::parse("scores"), WordsWanted::Scores);
+        assert_eq!(
+            WordsWanted::parse("alternatives"),
+            WordsWanted::Alternatives
+        );
+        assert_eq!(WordsWanted::parse("none"), WordsWanted::None);
+        assert_eq!(WordsWanted::parse("everything"), WordsWanted::None);
     }
 
     #[test]
@@ -555,15 +723,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Nothing present yet → error (names the missing config.json).
         assert!(resolve_files(dir.path()).is_err());
-
         std::fs::write(dir.path().join("config.json"), "{}").unwrap();
         assert!(resolve_files(dir.path()).is_err()); // tokenizer missing
         std::fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
         assert!(resolve_files(dir.path()).is_err()); // weights missing
         std::fs::write(dir.path().join("model.safetensors"), b"").unwrap();
-
         let files = resolve_files(dir.path()).unwrap();
-        assert!(files.config.ends_with("config.json"));
         assert!(files.tokenizer.ends_with("tokenizer.json"));
         assert!(files.weights.ends_with("model.safetensors"));
     }

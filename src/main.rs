@@ -32,7 +32,7 @@ use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 
 use super_voice_backend_whisper::context;
-use super_voice_backend_whisper::inference::WhisperEngine;
+use super_voice_backend_whisper::inference::{self, Transcript, WhisperEngine, WordsWanted};
 
 /// This backend implements exactly one provider (the model routing class every
 /// one of its models declares). A `/v1/load` naming any other provider is
@@ -43,6 +43,10 @@ const PROVIDER: &str = "local_whisper";
 const ENV_SOCKET: &str = "SUPER_VOICE_BACKEND_SOCKET";
 /// Names the backend's own directory, which holds the downloaded weights.
 const ENV_DIR: &str = "SUPER_VOICE_BACKEND_DIR";
+/// Names the one directory the backend may write to: where CubeCL keeps the
+/// GPU kernels it compiled and the loader the 4-bit blocks it made, so that
+/// only a first load pays for them.
+const ENV_CACHE_DIR: &str = "SUPER_VOICE_BACKEND_CACHE_DIR";
 /// Windows only: the handle of the pipe instance the daemon hands down.
 #[cfg(windows)]
 const ENV_PIPE_HANDLE: &str = "SUPER_VOICE_BACKEND_PIPE_HANDLE";
@@ -103,7 +107,19 @@ struct AppState {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        // CubeCL's ROCm compiler logs its whole IR after every pass at `info`.
+        .filter_module("pliron", log::LevelFilter::Warn)
+        .init();
+
+    let cache_dir = backend_var(ENV_CACHE_DIR).map(PathBuf::from);
+    if cache_dir.is_none() {
+        log::warn!(
+            "{ENV_CACHE_DIR} is not set, so compiled GPU kernels and 4-bit blocks are not kept \
+             between runs"
+        );
+    }
+    inference::configure_cubecl(cache_dir.as_deref());
 
     let socket =
         PathBuf::from(backend_var(ENV_SOCKET).context("SUPER_VOICE_BACKEND_SOCKET must be set")?);
@@ -325,6 +341,10 @@ async fn load(State(s): State<Arc<AppState>>, Json(req): Json<LoadReq>) -> impl 
 struct TranscribeOptions {
     #[serde(default)]
     stream_realtime: bool,
+    /// `none` (the default), `scores` or `alternatives`: whether to send
+    /// `words`, and with what.
+    #[serde(default)]
+    words: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -366,10 +386,12 @@ async fn transcribe(
     // The daemon's, not the caller's: read from the headers, not the body.
     let context = context::from_headers(&headers);
 
+    let words = WordsWanted::parse(req.options.words.as_deref().unwrap_or("none"));
+
     if req.options.stream_realtime {
-        transcribe_streaming(s, audio, sample_rate, language, context)
+        transcribe_streaming(s, audio, sample_rate, language, context, words)
     } else {
-        transcribe_oneshot(s, audio, sample_rate, language, context).await
+        transcribe_oneshot(s, audio, sample_rate, language, context, words).await
     }
 }
 
@@ -379,6 +401,7 @@ async fn transcribe_oneshot(
     sample_rate: u32,
     language: Option<String>,
     context: String,
+    words: WordsWanted,
 ) -> Response {
     let s2 = Arc::clone(&s);
     let result = tokio::task::spawn_blocking(move || {
@@ -386,15 +409,15 @@ async fn transcribe_oneshot(
         let engine = guard
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("engine not loaded"))?;
-        engine.transcribe(&audio, sample_rate, language.as_deref(), &context)
+        engine.transcribe(&audio, sample_rate, language.as_deref(), &context, words)
     })
     .await;
     match result {
-        Ok(Ok(text)) => (
-            StatusCode::OK,
-            Json(json!({ "status": "success", "transcription": text })),
-        )
-            .into_response(),
+        Ok(Ok(transcript)) => {
+            let mut body = transcript_json(&transcript);
+            body["status"] = json!("success");
+            (StatusCode::OK, Json(body)).into_response()
+        }
         Ok(Err(e)) => {
             let msg = format!("{e:#}");
             let code = if msg.contains("unsupported_language") {
@@ -430,6 +453,7 @@ fn transcribe_streaming(
     sample_rate: u32,
     language: Option<String>,
     context: String,
+    words: WordsWanted,
 ) -> Response {
     let (tx, mut rx) = mpsc::unbounded_channel::<SseFrame>();
     let s2 = Arc::clone(&s);
@@ -441,13 +465,19 @@ fn transcribe_streaming(
             let _ = tx.send(SseFrame::Error("engine not loaded".to_string()));
             return;
         };
-        let result =
-            engine.transcribe_streaming(&audio, sample_rate, language.as_deref(), &context, |t| {
+        let result = engine.transcribe_streaming(
+            &audio,
+            sample_rate,
+            language.as_deref(),
+            &context,
+            words,
+            |t| {
                 let _ = preview_tx.send(SseFrame::Preview(t.to_string()));
-            });
+            },
+        );
         match result {
-            Ok(text) => {
-                let _ = tx.send(SseFrame::Done(text));
+            Ok(transcript) => {
+                let _ = tx.send(SseFrame::Done(transcript));
             }
             Err(e) => {
                 let _ = tx.send(SseFrame::Error(format!("{e:#}")));
@@ -480,8 +510,19 @@ fn transcribe_streaming(
 
 enum SseFrame {
     Preview(String),
-    Done(String),
+    Done(Transcript),
     Error(String),
+}
+
+/// A transcript as the contract sends it: `transcription`, and `scorer` and
+/// `words` when there are words (`contract-draft.md` 1.1).
+fn transcript_json(transcript: &Transcript) -> Value {
+    let mut body = json!({ "transcription": transcript.text });
+    if let Some((scorer, words)) = &transcript.words {
+        body["scorer"] = json!(scorer);
+        body["words"] = json!(words);
+    }
+    body
 }
 
 impl SseFrame {
@@ -493,7 +534,7 @@ impl SseFrame {
             ),
             Self::Done(t) => format!(
                 "event: done\ndata: {}\n\n",
-                serde_json::to_string(&json!({ "transcription": t })).unwrap()
+                serde_json::to_string(&transcript_json(t)).unwrap()
             ),
             Self::Error(m) => format!(
                 "event: error\ndata: {}\n\n",
@@ -726,7 +767,10 @@ mod tests {
         assert!(s.contains(r#""text":"hi""#), "{s:?}");
         assert!(s.ends_with("\n\n"), "{s:?}");
 
-        let done = SseFrame::Done("final text".to_string());
+        let done = SseFrame::Done(Transcript {
+            text: "final text".to_string(),
+            words: None,
+        });
         assert!(done.is_terminal());
         let s = String::from_utf8(done.encode().to_vec()).unwrap();
         assert!(s.starts_with("event: done\n"), "{s:?}");
