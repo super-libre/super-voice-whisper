@@ -131,7 +131,8 @@ jobs:
         run: just check --no-default-features --features cpu
 
       - name: Run tests (CPU)
-        run: just test --no-default-features --features cpu
+        # Four test binaries link at once; on arm GNU ld needs 3-4 GB each, past the runner's 16 GB.
+        run: just test --no-default-features --features cpu -j 2
 
   # The macOS builds get a runner of their own: the Metal backend binds Apple's
   # frameworks, and oniguruma compiles C against Apple's SDK, so neither can be
