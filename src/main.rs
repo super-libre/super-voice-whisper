@@ -451,7 +451,12 @@ async fn transcribe_oneshot(
         let engine = guard
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("engine not loaded"))?;
-        engine.transcribe(&audio, sample_rate, language.as_deref(), &context, words)
+        // Released whether or not the transcription failed: a failed
+        // request's memory is just as dead.
+        let transcript =
+            engine.transcribe(&audio, sample_rate, language.as_deref(), &context, words);
+        engine.release_memory();
+        transcript
     })
     .await;
     match result {
@@ -525,6 +530,9 @@ fn transcribe_streaming(
                 let _ = tx.send(SseFrame::Error(format!("{e:#}")));
             }
         }
+        // After the last frame, which the caller has no reason to wait on;
+        // the lock is held until it is done.
+        engine.release_memory();
     });
 
     let stream = async_stream::stream! {

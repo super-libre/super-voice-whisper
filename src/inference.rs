@@ -547,7 +547,12 @@ impl WhisperEngine {
                 },
             ),
         }
-        self.warm_up(&done).context("warming up")?;
+        let warmed = self.warm_up(&done).context("warming up");
+        // The warm-up's longest clips need more scratch than most requests,
+        // and on a first load its tuning benchmarked every candidate kernel:
+        // the pools would keep all of it for the process.
+        self.release_memory();
+        warmed?;
         // What `expected_cache_entries` is calibrated against, on a cold load.
         info!(
             "Whisper warmed up in {:.1} s ({} steps captured, {} kernel-cache entries written)",
@@ -671,6 +676,23 @@ impl WhisperEngine {
             SHORT_CONTEXT_PROMPT.min(longest)
         } else {
             longest.max(len)
+        }
+    }
+
+    /// Hand the device memory nothing holds any more back to the driver.
+    ///
+    /// The pools keep the pages a request's activations lived in, so an idle
+    /// backend would otherwise hold its largest request's working memory on
+    /// top of the weights for as long as it stays loaded. It takes a few
+    /// milliseconds, and the next request allocates the pages again.
+    ///
+    /// Synced after. On CUDA the pages are freed in stream order, into the
+    /// driver's own pool, which hands them back to the system only at the next
+    /// synchronization.
+    pub fn release_memory(&self) {
+        self.device.memory_cleanup();
+        if let Err(e) = self.device.sync() {
+            warn!("syncing the device after releasing its memory failed: {e:?}");
         }
     }
 
