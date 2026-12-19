@@ -107,6 +107,17 @@ struct AppState {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Asked by `just stage`, for the `build.json` it writes beside the binary.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--built-for")
+    {
+        for accel in inference::built_for() {
+            println!("{accel}");
+        }
+        return Ok(());
+    }
+
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         // CubeCL's ROCm compiler logs its whole IR after every pass at `info`.
         .filter_module("pliron", log::LevelFilter::Warn)

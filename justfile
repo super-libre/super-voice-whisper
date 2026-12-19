@@ -17,21 +17,47 @@ build-release *args:
     cargo build --release --locked {{ args }}
 
 # Build, then copy the binary to the entrypoint name `backend.toml` declares, so
-# this directory can be installed with the daemon's Import-from-dir path. Cargo
-# already names the artifact that, and the release workflow tarballs it under the
-# same name, so a local install and a published one stage the same bytes under
-# the same name. On Windows the binary is `super-voice-backend-whisper.exe`,
-# which the daemon finds for the entrypoint. Usage: just stage [--features cuda|metal]
+# this directory can be installed in Super Voice with "Install manually" > "Local
+# folder". Cargo already names the artifact that, and the release workflow
+# tarballs it under the same name, so a local install and a published one stage
+# the same bytes under the same name. On Windows the binary is
+# `super-voice-backend-whisper.exe`, which the daemon finds for the entrypoint.
+#
+# `build.json` goes beside it and says which of the manifest's accelerators this
+# build runs on: a GPU build's GPU and the CPU, or the CPU alone. Super Voice
+# reads it when the directory is installed; without it, it cannot tell, and
+# keeps whichever accelerator was selected before. The staged binary names its
+# own accelerators, so the two cannot disagree. A CUDA build's has no
+# `cuda_major`: the binary does not know it, and the file may leave it out. The
+# old file goes first, so a stage that fails leaves none.
+# Usage: just stage [--no-default-features --features cuda|metal|cpu]
 [unix]
 stage *args: (build-release args)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rm -f build.json
     cp target/release/super-voice-backend-whisper super-voice-backend-whisper
-    @echo "staged super-voice-backend-whisper — this directory is now installable with Import from dir"
+    built_for="$(./super-voice-backend-whisper --built-for)"
+    target="$(rustc --print host-tuple)"
+    mapfile -t names <<< "$built_for"
+    : "${names[0]:?the staged binary named no accelerator}" "${target:?rustc named no host target}"
+    if [ "${#names[@]}" -eq 1 ]; then
+        accel="\"${names[0]}\""
+    else
+        accel="$(printf '"%s", ' "${names[@]}")"
+        accel="[${accel%, }]"
+    fi
+    trap 'rm -f build.json' ERR
+    printf '{ "target": "%s", "accel": %s }\n' "$target" "$accel" > build.json
+    echo "staged super-voice-backend-whisper (${names[*]}) — install this directory in Super Voice with Install manually > Local folder"
 
-# See the Unix `stage` above.
+# See the Unix `stage` above. PowerShell writes `build.json`, since cmd cannot.
 [windows]
 stage *args: (build-release args)
+    if exist build.json del build.json
     copy /Y target\release\super-voice-backend-whisper.exe super-voice-backend-whisper.exe
-    @echo staged super-voice-backend-whisper.exe. This directory is now installable with Import from dir.
+    powershell -NoProfile -Command "$accel = @(.\super-voice-backend-whisper.exe --built-for | Where-Object { $_ }); if ($LASTEXITCODE -or -not $accel) { exit 1 }; $target = rustc --print host-tuple; if ($LASTEXITCODE -or -not $target) { exit 1 }; if ($accel.Count -eq 1) { $accel = $accel[0] }; [ordered]@{ target = $target; accel = $accel } | ConvertTo-Json -Compress | Set-Content -Encoding ascii build.json"
+    @echo staged super-voice-backend-whisper.exe. Install this directory in Super Voice with Install manually, Local folder.
 
 # Runs a clippy check — mirrors Super Voice's lint. There, `--all-features
 # --workspace` enables no CUDA (workspace crates have no cuda feature; the GPU

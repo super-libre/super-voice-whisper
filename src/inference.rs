@@ -151,6 +151,28 @@ fn cpu_device() -> Option<Device> {
     None
 }
 
+/// The accelerators this build runs on, spelled as the manifest's `accel`
+/// spells them: the GPU [`gpu_device`] picks, then the CPU when the build
+/// carries one, which [`select_device`] falls back to. `--built-for` prints
+/// them, one per line, for the `build.json` that `just stage` writes.
+#[must_use]
+pub fn built_for() -> Vec<&'static str> {
+    let gpu = if cfg!(feature = "cuda") {
+        Some("cuda")
+    } else if cfg!(feature = "rocm") {
+        Some("rocm")
+    } else if cfg!(feature = "vulkan") {
+        Some("vulkan")
+    } else if cfg!(feature = "metal") {
+        Some("metal")
+    } else {
+        None
+    };
+    gpu.into_iter()
+        .chain(cfg!(feature = "cpu").then_some("cpu"))
+        .collect()
+}
+
 /// Whether `device` comes up: a first operation on it, a panic caught.
 fn device_works(device: &Device) -> bool {
     let device = device.clone();
