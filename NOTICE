@@ -1,0 +1,75 @@
+Super Voice — Whisper backend
+Copyright (C) 2026 Jorge Menjivar <jorge@menjivar.ai>
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. See LICENSE for the full text.
+
+This backend derives from the third-party work below. Apart from the two mel
+filter banks named under candle, nothing in this list is redistributed in this
+repository or in its release archives: the inference framework is compiled in
+from pinned dependencies, and the weights are downloaded by the Super Voice
+daemon on the user's machine.
+
+
+## candle — MIT / Apache-2.0
+
+Copyright (c) 2023 The candle contributors. https://github.com/huggingface/candle
+
+The model this backend implements. `src/whisper` is a port to Burn of
+`candle_transformers::models::whisper` at
+https://github.com/jorge-menjivar/candle revision eef47d5, which this backend
+ran before the port: the encoder, the decoder and their checkpoint layout.
+`src/inference.rs` keeps the candle backend's decoding choices. The mel filter
+banks `src/data/melfilters.bytes` (80 bins) and `src/data/melfilters128.bytes`
+(128 bins, large-v3 and large-v3-turbo) are candle's Whisper example's.
+
+
+## whisper.cpp — MIT
+
+Copyright (c) 2023-2024 The ggml authors. https://github.com/ggml-org/whisper.cpp
+
+`src/whisper/audio.rs` computes the log-mel spectrogram with whisper.cpp's
+algorithm, as candle's Whisper does: the framing, the mirrored power spectrum,
+the padding and the unrolled sums. It came by way of the Super Voice Voxtral
+backend's port of the same code.
+
+
+## Burn — MIT / Apache-2.0
+
+Copyright (c) 2022 Nathaniel Simard & Burn Framework Contributors.
+https://github.com/tracel-ai/burn
+
+The inference framework, pinned to https://github.com/jorge-menjivar/burn at
+revision b9813dc447c5c0e89a1e871a80c9fdfdb23809d2 (branch `wip/asr-combined`):
+upstream Burn plus the fork's fusion fixes, graph capture and `burn-kquant`,
+which keeps the decoder's projections as Q4_K and Q6_K blocks. Its quantizer
+and the Q4_K_M placement follow llama.cpp's (MIT, Copyright (c) 2023-2024 The
+ggml authors, https://github.com/ggml-org/llama.cpp). The CubeCL and cubek
+Burn builds against are pinned to forks too:
+https://github.com/jorge-menjivar/cubecl at revision
+d23dee47025b92b7dfdd0992bf2bd32b7bcb82d4 (`wip/cubecl-coal-new`) and
+https://github.com/jorge-menjivar/cubek at revision
+0b1a854ea6a1f41152885ba6041d48024362d361 (`wip/cubek-asr-combined`), both
+MIT / Apache-2.0, Copyright (c) 2022 Nathaniel Simard & CubeCL Framework
+Contributors.
+
+
+## Fetched at runtime, not redistributed here
+
+These are downloaded by the Super Voice daemon on the user's machine before
+first use, under their own terms; no part of them is contained in this
+repository or its release archives.
+
+  * OpenAI's Whisper checkpoints (tiny, base, small and medium, each also as
+    `.en`, large and large-v3-turbo) from https://huggingface.co/openai, with
+    their configuration and tokenizer files. Copyright OpenAI. Apache-2.0
+    (large-v3-turbo: MIT), as their model cards state.
+
+
+## Test fixture
+
+`tests/data/jfk.wav` is an excerpt of John F. Kennedy's 1961
+inaugural address, a work of the United States government and in the public
+domain.
