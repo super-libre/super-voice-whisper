@@ -20,6 +20,9 @@
 //! directly, and [`fit`] keeps the start of a context too long for the budget.
 //! It cuts such a context after its last full sentence: Whisper finishes a
 //! sentence its prompt leaves open, and those words would open the transcript.
+//! For the same reason [`close`] ends what is kept as a finished sentence.
+
+use std::borrow::Cow;
 
 use anyhow::{Result, anyhow};
 use axum::http::HeaderMap;
@@ -155,6 +158,55 @@ fn last_sentence(text: &str) -> &str {
     }
 }
 
+/// `text` as a finished sentence: as it is when it ends one, with a `.`, `?`,
+/// `!` or `…`, or their Chinese and Japanese forms, before any closing quote
+/// or bracket. Otherwise the comma, semicolon or colon it trails off with is
+/// dropped and a period added, `。` after Chinese or Japanese. Empty when
+/// `text` holds nothing but such punctuation.
+///
+/// Whisper goes on with a prompt that stops mid-sentence, as it does with a
+/// cut one (see [`fit`]): given a prompt with no period, or the terms alone,
+/// which [`fold`] joins with commas, whisper-tiny and whisper-base wrote the
+/// prompt's next words, or one term over and over, in place of what was said.
+#[must_use]
+pub fn close(text: &str) -> Cow<'_, str> {
+    const CLOSERS: [char; 9] = [
+        '"', '\'', ')', ']', '\u{201d}', '\u{2019}', '\u{300d}', '\u{300f}', '\u{ff09}',
+    ];
+    const ENDS: [char; 8] = [
+        '.', '?', '!', '\u{2026}', '\u{3002}', '\u{ff0e}', '\u{ff1f}', '\u{ff01}',
+    ];
+    let text = text.trim_end();
+    if text.trim_end_matches(CLOSERS).ends_with(ENDS) {
+        return Cow::Borrowed(text);
+    }
+    let open = text.trim_end_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ';' | ':' | '\u{3001}' | '\u{ff0c}' | '\u{ff1b}' | '\u{ff1a}'
+            )
+    });
+    let Some(last) = open.chars().last() else {
+        return Cow::Borrowed("");
+    };
+    let mark = if is_cjk(last) { '\u{3002}' } else { '.' };
+    Cow::Owned(format!("{open}{mark}"))
+}
+
+/// Whether `c` is written in Chinese or Japanese, which end a sentence with
+/// `。`: a kana, an ideograph or a full-width form.
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3040}'..='\u{30ff}'
+            | '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{ff00}'..='\u{ffef}'
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,6 +321,37 @@ mod tests {
         assert_eq!(last_sentence("\nNotes"), "\nNotes");
     }
 
+    #[test]
+    fn a_context_ends_as_a_finished_sentence() {
+        // One that ends a sentence is kept as it is.
+        assert_eq!(close("A note. Is it ready? "), "A note. Is it ready?");
+        assert_eq!(close("He said \"it is done.\""), "He said \"it is done.\"");
+        assert_eq!(close("Wait\u{2026}"), "Wait\u{2026}");
+        // A prompt with no period gets one.
+        assert_eq!(close("Notes about the release"), "Notes about the release.");
+        assert_eq!(close("Burn 0.23 and main.rs"), "Burn 0.23 and main.rs.");
+        // The terms alone, whole or cut after a comma, end with a period.
+        assert_eq!(close("CubeCL, Burn"), "CubeCL, Burn.");
+        assert_eq!(
+            close(last_sentence(cut_before("Siobhan, Niamh, Qwen", 12))),
+            "Siobhan."
+        );
+        assert_eq!(close("Agenda:"), "Agenda.");
+        // Chinese and Japanese end with their own full stop.
+        assert_eq!(close("\u{4f60}\u{597d}"), "\u{4f60}\u{597d}\u{3002}");
+        assert_eq!(
+            close("\u{4f60}\u{597d}\u{ff0c}"),
+            "\u{4f60}\u{597d}\u{3002}"
+        );
+        assert_eq!(
+            close("\u{4f60}\u{597d}\u{3002}"),
+            "\u{4f60}\u{597d}\u{3002}"
+        );
+        // Nothing but punctuation closes to nothing.
+        assert_eq!(close(", "), "");
+        assert_eq!(close(""), "");
+    }
+
     /// whisper-tiny's tokenizer, downloaded from Hugging Face the first time
     /// into the folder the ignored tests in `tests/transcribe_e2e.rs` keep
     /// whisper-tiny in.
@@ -295,7 +378,8 @@ mod tests {
     }
 
     /// A context past Whisper's budget is cut at a whole term, keeping its
-    /// start, and what is kept fits the 223 tokens the previous text may take.
+    /// start, and closed; what is kept fits the 223 tokens the previous text
+    /// may take, cut with two to spare as the decoder cuts it.
     #[test]
     #[ignore = "pulls whisper-tiny's tokenizer from Hugging Face"]
     fn a_long_context_is_cut_to_whole_terms_within_the_budget() {
@@ -303,14 +387,14 @@ mod tests {
         let terms: Vec<String> = (0..300).map(|i| format!("Term{i}")).collect();
         let context = fold(Some("Notes."), &terms);
 
-        let kept = fit(&tokenizer, &context, 223).unwrap();
+        let kept = close(fit(&tokenizer, &context, 221).unwrap());
         assert!(
             kept.starts_with("Term0, Term1,"),
             "the start is kept: {kept:?}"
         );
-        let last = kept.trim_end_matches(',').rsplit(", ").next().unwrap();
+        let last = kept.strip_suffix('.').unwrap().rsplit(", ").next().unwrap();
         assert!(terms.iter().any(|t| t == last), "{last:?} is a whole term");
         let tokens = tokenizer.encode(format!(" {kept}"), false).unwrap();
-        assert!(tokens.len() <= 224, "{} tokens", tokens.len());
+        assert!(tokens.len() <= 223, "{} tokens", tokens.len());
     }
 }

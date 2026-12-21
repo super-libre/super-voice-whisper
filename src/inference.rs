@@ -810,13 +810,17 @@ impl WhisperEngine {
     /// decoder gives the previous text at most half of them, less one, so the
     /// transcription keeps the other half: 223 tokens on every Whisper model.
     /// [`context::fit`] keeps the start of a longer context, cut after its
-    /// last full sentence, or at a word when no sentence ends in time.
+    /// last full sentence, or at a word when no sentence ends in time, and
+    /// [`context::close`] ends what is kept as a finished sentence.
     fn prompt_tokens(&self, context: &str) -> Result<Vec<u32>> {
-        if context.trim().is_empty() {
+        let max = self.max_context_tokens();
+        // Two tokens of the budget are kept spare: one for the period that
+        // may close the context, one for the leading space, which can split
+        // its first word into one token more.
+        let kept = context::close(context::fit(&self.tokenizer, context, max - 2)?);
+        if kept.is_empty() {
             return Ok(Vec::new());
         }
-        let max = self.max_context_tokens();
-        let kept = context::fit(&self.tokenizer, context, max)?;
         // A prompt carries the leading space a word in running text has, as
         // OpenAI's decoder encodes one.
         let encoding = self
