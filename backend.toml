@@ -250,7 +250,10 @@
     "yue"
   ]
   supported_devices      = ["cpu", "gpu"]
-  estimated_vram_bytes   = 1073741824
+  # The process takes the most on a first load, which compiles and tunes the
+  # kernels: 0.53 GiB with CUDA on an RTX 3090, 0.34 GiB with Vulkan on an AMD
+  # BC-250. The estimate is the larger plus 10%, rounded up to 0.1 GiB.
+  estimated_vram_bytes   = 644245094
   processing_interval_ms = 1000
   files                  = [
     { url = "https://huggingface.co/openai/whisper-tiny/resolve/169d4a4341b33bc18d8881c4b69c2e104e1cc0af/config.json", destination = "models/whisper-tiny/config.json", sha256 = "ffdccec4f3211f4c63310f2b7098f309fe70f3952cedc5e4d11e43f5b2379b98" },
@@ -971,7 +974,9 @@
     "yue"
   ]
   supported_devices      = ["cpu", "gpu"]
-  estimated_vram_bytes   = 3221225472
+  # As for whisper-tiny: a first load peaks at 1.84 GiB with CUDA and 1.68 GiB
+  # with Vulkan. The larger plus 10%, rounded up to 0.1 GiB.
+  estimated_vram_bytes   = 2254857830
   processing_interval_ms = 2000
   files                  = [
     { url = "https://huggingface.co/openai/whisper-large-v3-turbo/resolve/41f01f3fe87f28c78e2fbf8b568835947dd65ed9/config.json", destination = "models/whisper-large-v3-turbo/config.json", sha256 = "c5b526b3e3cd64cd8940dabb45e8ba726629e22d8ed389c29b552f9140daf04a" },
