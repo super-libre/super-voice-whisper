@@ -8,6 +8,14 @@
 //! first and the Nyquist one counts its mirror image too, and the spectrogram
 //! is rounded up to a half window and given one more half window of silence.
 //!
+//! A clip longer than one window is cut where it is quietest near each
+//! window's end ([`window_starts`]), and every window is the spectrogram of
+//! its own samples and then silence. Read without timestamps, the model
+//! writes a window that ends in silence to its end, and stops short of the end
+//! of one that speech runs out of: it leaves what it takes for an unfinished
+//! segment to the next window, which OpenAI's decoder then starts at the last
+//! timestamp. Windows cut every 30 seconds lost those words.
+//!
 //! Plain Rust on the host: a few milliseconds a clip.
 
 use std::f32::consts::PI;
@@ -19,9 +27,17 @@ pub const HOP_LENGTH: usize = 160;
 pub const CHUNK_SAMPLES: usize = 480_000;
 /// Mel frames per window.
 pub const CHUNK_FRAMES: usize = CHUNK_SAMPLES / HOP_LENGTH;
-/// The frames whisper.cpp pads the spectrogram with and rounds it up to: half
-/// a window.
-const PAD_FRAMES: usize = CHUNK_FRAMES / 2;
+/// The most samples a window holds when another follows it: a second less
+/// than it reads, so that it ends in silence the model can tell from a breath.
+const LATEST_CUT: usize = CHUNK_SAMPLES - SAMPLE_RATE as usize;
+/// How far before [`LATEST_CUT`] a window may end: the cut is looked for in
+/// these samples. Speech seldom runs eight seconds without a gap between two
+/// words.
+const CUT_SEARCH: usize = 8 * SAMPLE_RATE as usize;
+/// Half the stretch whose energy says how quiet a place is, in hops: 0.15 s
+/// on either side of the cut. A stretch that long is a pause between phrases
+/// before it is the closure of a consonant.
+const QUIET_HOPS: usize = 15;
 
 /// The 80-bin filter bank of every Whisper before large-v3.
 const MEL_FILTERS_80: &[u8] = include_bytes!("../data/melfilters.bytes");
@@ -65,40 +81,85 @@ impl Windows {
     }
 }
 
-/// The spectrogram of `samples` in as many 30-second windows as the clip
-/// needs, at least one. The last window's frames past the clip are the
-/// spectrogram of its padding, silence, as OpenAI's decoder reads them.
+/// The sample each window of `samples` starts at: the first at 0, and each
+/// one after it where the one before was cut.
+///
+/// A clip of one window or less is not cut. In a longer one, a window that
+/// another follows ends in the middle of the quietest stretch of
+/// 2 · [`QUIET_HOPS`] hops whose middle lies in the [`CUT_SEARCH`] samples
+/// up to [`LATEST_CUT`], the last such stretch when several are as quiet, so
+/// that no word is cut where there is a gap to cut in. Where there is none,
+/// the cut falls where the speech is weakest.
 #[must_use]
-pub fn windows(samples: &[f32], filters: &[f32], n_mels: usize) -> Windows {
-    let mel = log_mel_spectrogram(samples, filters, n_mels);
-    let frames = mel.len() / n_mels;
-    let windows = samples.len().div_ceil(CHUNK_SAMPLES).max(1);
-    let mut data = vec![0.0; windows * n_mels * CHUNK_FRAMES];
-    for window in 0..windows {
-        let start = window * CHUNK_FRAMES;
-        let len = CHUNK_FRAMES.min(frames.saturating_sub(start));
-        for m in 0..n_mels {
-            let from = &mel[m * frames + start..m * frames + start + len];
-            let to = (window * n_mels + m) * CHUNK_FRAMES;
-            data[to..to + len].copy_from_slice(from);
+pub fn window_starts(samples: &[f32]) -> Vec<usize> {
+    let mut starts = vec![0];
+    let mut start = 0;
+    while samples.len() - start > CHUNK_SAMPLES {
+        start = quietest(samples, start + LATEST_CUT - CUT_SEARCH, start + LATEST_CUT);
+        starts.push(start);
+    }
+    starts
+}
+
+/// The middle of the quietest stretch of `samples` among those whose middle
+/// is `from`, a whole number of hops after it, or `to`: the last of them when
+/// several are as quiet. The stretches lie within `samples`.
+fn quietest(samples: &[f32], from: usize, to: usize) -> usize {
+    let half = QUIET_HOPS * HOP_LENGTH;
+    let mut cut = from;
+    let mut least = f64::INFINITY;
+    for middle in (from..=to).step_by(HOP_LENGTH) {
+        let energy: f64 = samples[middle - half..middle + half]
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum();
+        if energy <= least {
+            least = energy;
+            cut = middle;
         }
     }
+    cut
+}
+
+/// The spectrogram of `samples` in as many windows as [`window_starts`] cuts
+/// the clip into, at least one. A window's frames past its samples are the
+/// spectrogram of silence, as OpenAI's decoder reads the end of a clip.
+///
+/// The loudest frame of the whole clip sets the floor of every window, as it
+/// does where the clip's spectrogram is computed in one piece.
+#[must_use]
+pub fn windows(samples: &[f32], filters: &[f32], n_mels: usize) -> Windows {
+    let starts = window_starts(samples);
+    let mut data = Vec::with_capacity(starts.len() * n_mels * CHUNK_FRAMES);
+    for (window, &start) in starts.iter().enumerate() {
+        let end = starts.get(window + 1).copied().unwrap_or(samples.len());
+        data.extend(mel_energies(
+            &samples[start..end],
+            CHUNK_FRAMES,
+            filters,
+            n_mels,
+        ));
+    }
+    scale(&mut data);
     Windows {
         data,
-        count: windows,
+        count: starts.len(),
         n_mels,
     }
 }
 
-/// whisper.cpp's log-mel spectrogram: `(n_mels, frames)`, row-major, where
-/// `frames` is the sample count over the hop, rounded up to a half window,
-/// plus one more half window.
+/// The log10 mel energies of the first `frames` frames of `samples`, with
+/// silence after the samples: `(n_mels, frames)`, row-major. Not yet floored
+/// and scaled; see [`scale`].
+///
+/// whisper.cpp's spectrogram: a frame starts at its hop, and the power of
+/// every bin but the first and the Nyquist one counts its mirror image too.
 ///
 /// # Panics
 ///
 /// If a thread computing a share of the frames panics.
-pub fn log_mel_spectrogram(samples: &[f32], filters: &[f32], n_mels: usize) -> Vec<f32> {
-    let n_len = (samples.len() / HOP_LENGTH).div_ceil(PAD_FRAMES) * PAD_FRAMES + PAD_FRAMES;
+fn mel_energies(samples: &[f32], frames: usize, filters: &[f32], n_mels: usize) -> Vec<f32> {
+    let n_len = frames;
     let mut padded = samples.to_vec();
     padded.resize(n_len * HOP_LENGTH, 0.0);
 
@@ -143,12 +204,16 @@ pub fn log_mel_spectrogram(samples: &[f32], filters: &[f32], n_mels: usize) -> V
             }
         }
     }
+    mel
+}
 
+/// Floors the log10 mel energies `mel` eight below their maximum and scales
+/// them to what the encoder reads, as whisper.cpp does.
+fn scale(mel: &mut [f32]) {
     let floor = mel.iter().copied().fold(f32::NEG_INFINITY, f32::max) - 8.0;
-    for m in &mut mel {
+    for m in mel {
         *m = m.max(floor) / 4.0 + 1.0;
     }
-    mel
 }
 
 /// Append the `n_mels` log10 energies of frame `frame` to `out`.
@@ -277,10 +342,42 @@ mod tests {
         assert!(mel_filters(64).is_none());
     }
 
+    /// `seconds` of a tone at a level speech has.
+    fn tone(seconds: usize) -> Vec<f32> {
+        #[allow(clippy::cast_precision_loss)]
+        (0..seconds * SAMPLE_RATE as usize)
+            .map(|i| 0.3 * (i as f32 * 0.2).sin())
+            .collect()
+    }
+
+    /// The sample `seconds` and `hundredths` into a clip.
+    fn at(seconds: usize, hundredths: usize) -> usize {
+        seconds * SAMPLE_RATE as usize + hundredths * HOP_LENGTH
+    }
+
+    /// The spectrogram of a whole clip in one piece, as every clip was read
+    /// before a long one was cut where it is quiet: `(n_mels, frames)`,
+    /// row-major, where `frames` is the sample count over the hop, rounded up
+    /// to a half window, plus one more half window.
+    fn whole_spectrogram(samples: &[f32], filters: &[f32], n_mels: usize) -> (Vec<f32>, usize) {
+        let half = CHUNK_FRAMES / 2;
+        let frames = (samples.len() / HOP_LENGTH).div_ceil(half) * half + half;
+        let mut mel = mel_energies(samples, frames, filters, n_mels);
+        scale(&mut mel);
+        (mel, frames)
+    }
+
+    /// Whether frame `t` of `window` is silence: every bin at the floor.
+    fn silent(window: &[f32], n_mels: usize, t: usize, floor: f32) -> bool {
+        (0..n_mels).all(|m| window[m * CHUNK_FRAMES + t].to_bits() == floor.to_bits())
+    }
+
     #[test]
     fn a_clip_takes_the_windows_it_spans() {
         let filters = mel_filters(80).unwrap();
-        for (seconds, expected) in [(1, 1), (30, 1), (31, 2), (61, 3)] {
+        // A steady sound has no quiet place, so a window another follows
+        // holds all it may: 29 s.
+        for (seconds, expected) in [(1, 1), (30, 1), (31, 2), (59, 2), (60, 3), (61, 3)] {
             let samples = vec![0.01f32; seconds * 16_000];
             let w = windows(&samples, &filters, 80);
             assert_eq!(w.count, expected, "{seconds} s");
@@ -288,22 +385,113 @@ mod tests {
         }
     }
 
-    /// The window is the spectrogram's first frames, padding included.
+    /// A clip of one window is read as it was before long clips were cut
+    /// where they are quiet, to the bit: its spectrogram's first frames,
+    /// padding included.
     #[test]
-    fn a_window_is_the_spectrogram_s_frames() {
-        #[allow(clippy::cast_precision_loss)]
-        let samples: Vec<f32> = (0..5 * 16_000).map(|i| (i as f32 * 0.01).sin()).collect();
+    fn a_clip_of_one_window_is_read_as_before() {
         let filters = mel_filters(128).unwrap();
-        let mel = log_mel_spectrogram(&samples, &filters, 128);
-        let frames = mel.len() / 128;
-        let w = windows(&samples, &filters, 128);
-        for m in [0, 17, 127] {
-            for t in [0, 1, 600, CHUNK_FRAMES - 1] {
-                assert_eq!(
-                    w.window(0)[m * CHUNK_FRAMES + t].to_bits(),
-                    mel[m * frames + t].to_bits()
+        for samples in [5 * 16_000, 30 * 16_000 - 77, 30 * 16_000] {
+            #[allow(clippy::cast_precision_loss)]
+            let samples: Vec<f32> = (0..samples).map(|i| (i as f32 * 0.01).sin()).collect();
+            let (mel, frames) = whole_spectrogram(&samples, &filters, 128);
+            let w = windows(&samples, &filters, 128);
+            assert_eq!(w.count, 1);
+            for m in 0..128 {
+                for t in 0..CHUNK_FRAMES {
+                    assert_eq!(
+                        w.window(0)[m * CHUNK_FRAMES + t].to_bits(),
+                        mel[m * frames + t].to_bits(),
+                        "{} samples, bin {m}, frame {t}",
+                        samples.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Speech that runs across second 30 with a pause before it: the first
+    /// window ends in the pause and is silence from there, and the second
+    /// starts there. Cut at second 30, the first window ran out in the middle
+    /// of the speech, and the model left the words after the pause to a
+    /// second window that began past them.
+    #[test]
+    fn a_window_another_follows_ends_in_a_pause_and_then_silence() {
+        let mut samples = tone(40);
+        samples[at(26, 0)..at(26, 40)].fill(0.0);
+        // The last 0.3 s that lie in the pause are around second 26.25.
+        let cut = at(26, 25);
+        assert_eq!(window_starts(&samples), [0, cut]);
+
+        let filters = mel_filters(80).unwrap();
+        let w = windows(&samples, &filters, 80);
+        assert_eq!(w.count, 2);
+        let floor = w.data.iter().copied().fold(f32::INFINITY, f32::min);
+        let (first, second) = (w.window(0), w.window(1));
+        let pause = at(26, 0) / HOP_LENGTH;
+        // A frame reaches 2.5 hops on, so the last ones before the pause
+        // hold some of it.
+        assert!((0..pause - 3).all(|t| !silent(first, 80, t, floor)));
+        assert!((pause..CHUNK_FRAMES).all(|t| silent(first, 80, t, floor)));
+        // The second window is the clip from the cut on: the rest of the
+        // pause, the tone to the clip's end, then silence.
+        let (resumes, ends) = (
+            (at(26, 40) - cut) / HOP_LENGTH,
+            (samples.len() - cut) / HOP_LENGTH,
+        );
+        assert!((0..resumes - 3).all(|t| silent(second, 80, t, floor)));
+        assert!((resumes..ends - 3).all(|t| !silent(second, 80, t, floor)));
+        assert!((ends..CHUNK_FRAMES).all(|t| silent(second, 80, t, floor)));
+    }
+
+    /// Without a pause the cut falls where the sound is weakest, and a gap
+    /// too short to hold the stretch that is measured does not draw it.
+    #[test]
+    fn a_clip_without_a_pause_is_cut_where_it_is_weakest() {
+        let mut samples = tone(40);
+        for s in &mut samples[at(23, 0)..at(23, 50)] {
+            *s *= 0.5;
+        }
+        samples[at(27, 0)..at(27, 5)].fill(0.0);
+        let starts = window_starts(&samples);
+        assert_eq!(starts.len(), 2);
+        assert!(
+            (at(23, 15)..=at(23, 35)).contains(&starts[1]),
+            "cut at sample {}",
+            starts[1]
+        );
+    }
+
+    /// Every sample is in one window and only one, a window another follows
+    /// leaves a second of silence, and only a clip longer than a window is
+    /// cut.
+    #[test]
+    fn windows_leave_nothing_out_and_repeat_nothing() {
+        for len in [
+            0,
+            1,
+            CHUNK_SAMPLES,
+            CHUNK_SAMPLES + 1,
+            45 * 16_000 + 7,
+            100 * 16_000,
+        ] {
+            // A sound that rises and falls, so that the cuts are not all at
+            // the latest place.
+            #[allow(clippy::cast_precision_loss)]
+            let samples: Vec<f32> = (0..len)
+                .map(|i| (i as f32 * 0.2).sin() * (i as f32 * 0.0001).sin())
+                .collect();
+            let starts = window_starts(&samples);
+            assert_eq!(starts[0], 0);
+            assert_eq!(starts.len() == 1, len <= CHUNK_SAMPLES, "{len} samples");
+            for pair in starts.windows(2) {
+                let held = pair[1] - pair[0];
+                assert!(
+                    (LATEST_CUT - CUT_SEARCH..=LATEST_CUT).contains(&held),
+                    "{len} samples: a window of {held}"
                 );
             }
+            assert!(len - starts[starts.len() - 1] <= CHUNK_SAMPLES);
         }
     }
 }
