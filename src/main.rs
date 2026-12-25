@@ -37,7 +37,7 @@ mod progress;
 mod whisper;
 mod words;
 
-use inference::{Transcript, WhisperEngine, WordsWanted};
+use inference::{Transcript, WhisperEngine};
 use progress::Report;
 
 /// This backend implements exactly one provider (the model routing class every
@@ -407,10 +407,12 @@ async fn load(State(s): State<Arc<AppState>>, Json(req): Json<LoadReq>) -> impl 
 struct TranscribeOptions {
     #[serde(default)]
     stream_realtime: bool,
-    /// `none` (the default), `scores` or `alternatives`: whether to send
-    /// `words`, and with what.
+    /// Whether to send `words`: only `true` asks (see
+    /// [`inference::words_wanted`]). Read as any JSON value, so that a value
+    /// this backend does not know asks for nothing rather than failing the
+    /// request.
     #[serde(default)]
-    words: Option<String>,
+    words: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -452,7 +454,7 @@ async fn transcribe(
     // The daemon's, not the caller's: read from the headers, not the body.
     let context = context::from_headers(&headers);
 
-    let words = WordsWanted::parse(req.options.words.as_deref().unwrap_or("none"));
+    let words = inference::words_wanted(req.options.words.as_ref());
 
     if req.options.stream_realtime {
         transcribe_streaming(s, audio, sample_rate, language, context, words)
@@ -467,7 +469,7 @@ async fn transcribe_oneshot(
     sample_rate: u32,
     language: Option<String>,
     context: String,
-    words: WordsWanted,
+    words: bool,
 ) -> Response {
     let s2 = Arc::clone(&s);
     let result = tokio::task::spawn_blocking(move || {
@@ -524,7 +526,7 @@ fn transcribe_streaming(
     sample_rate: u32,
     language: Option<String>,
     context: String,
-    words: WordsWanted,
+    words: bool,
 ) -> Response {
     let (tx, mut rx) = mpsc::unbounded_channel::<SseFrame>();
     let s2 = Arc::clone(&s);
@@ -588,12 +590,11 @@ enum SseFrame {
     Error(String),
 }
 
-/// A transcript as the contract sends it: `transcription`, and `scorer` and
-/// `words` when there are words (`contract-draft.md` 1.1).
+/// A transcript as the contract sends it: `transcription`, and `words` when
+/// there are words.
 fn transcript_json(transcript: &Transcript) -> Value {
     let mut body = json!({ "transcription": transcript.text });
-    if let Some((scorer, words)) = &transcript.words {
-        body["scorer"] = json!(scorer);
+    if let Some(words) = &transcript.words {
         body["words"] = json!(words);
     }
     body
@@ -911,6 +912,72 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("load did not reach error state");
+    }
+
+    /// The daemon asks with `options.words: true`. A value this backend does
+    /// not know parses too, and asks for nothing, rather than failing the
+    /// request.
+    #[test]
+    fn a_request_asking_for_words_parses() {
+        for (words, asks) in [
+            (json!(true), true),
+            (json!("raw"), false),
+            (json!(false), false),
+            (json!("scores"), false),
+            (json!(7), false),
+            (json!({ "kind": "raw" }), false),
+        ] {
+            let req: TranscribeReq = serde_json::from_value(
+                json!({ "audio_data": [0.0], "options": { "words": words } }),
+            )
+            .unwrap_or_else(|e| panic!("{words}: {e}"));
+            assert_eq!(
+                inference::words_wanted(req.options.words.as_ref()),
+                asks,
+                "{words}"
+            );
+        }
+        let req: TranscribeReq = serde_json::from_value(json!({ "audio_data": [0.0] })).unwrap();
+        assert!(!inference::words_wanted(req.options.words.as_ref()));
+    }
+
+    /// The body carries `words` beside `transcription` and nothing else of
+    /// theirs: no scorer, no times. Without words it is the plain transcript.
+    #[test]
+    fn the_transcript_body_has_the_contracts_shape() {
+        let plain = Transcript {
+            text: "Ship it.".to_string(),
+            words: None,
+        };
+        assert_eq!(
+            transcript_json(&plain),
+            json!({ "transcription": "Ship it." })
+        );
+        let with = Transcript {
+            text: "Ship it.".to_string(),
+            words: Some(vec![
+                words::Word {
+                    text: "Ship".to_string(),
+                    confidence: 0.5,
+                    alternatives: vec!["Shop".to_string()],
+                },
+                words::Word {
+                    text: "it.".to_string(),
+                    confidence: 1.0,
+                    alternatives: Vec::new(),
+                },
+            ]),
+        };
+        assert_eq!(
+            transcript_json(&with),
+            json!({
+                "transcription": "Ship it.",
+                "words": [
+                    { "text": "Ship", "confidence": 0.5, "alternatives": ["Shop"] },
+                    { "text": "it.", "confidence": 1.0 },
+                ],
+            })
+        );
     }
 
     #[test]

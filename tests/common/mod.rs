@@ -182,6 +182,13 @@ impl Backend {
         (status, serde_json::from_slice(&body).unwrap())
     }
 
+    /// `POST /v1/transcribe` with a whole request body of the caller's own.
+    pub async fn transcribe_body(&self, payload: &Value) -> (u16, Value) {
+        let body = serde_json::to_vec(payload).unwrap();
+        let (status, body) = self.request("POST", "/v1/transcribe", body).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
     /// Poll `/v1/status` until `state` is one of `wanted`, or panic on timeout.
     pub async fn wait_for_state(&self, wanted: &[&str], timeout: Duration) -> Value {
         let deadline = Instant::now() + timeout;
