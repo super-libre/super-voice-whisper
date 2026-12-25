@@ -300,3 +300,76 @@ async fn a_recording_longer_than_a_window_keeps_its_words() {
         );
     }
 }
+
+/// Asked for words, the real model answers them as the contract has them:
+/// lined up with the transcript, each confidence from 0 to 1, and at most
+/// three alternatives, each a whole word. Checking the guesses changes no
+/// word of the transcript, over two windows. The clip is played three times
+/// with noise, so that the model has guesses to check.
+#[tokio::test]
+#[ignore = "pulls ~75 MB of weights and runs CPU inference"]
+async fn words_come_back_as_the_contract_has_them() {
+    let backend = ready_on_cpu("whisper-tiny", "openai/whisper-tiny").await;
+    let (samples, sr) = read_wav_mono_f32(JFK);
+    let mut seed = 0x2545_f491_u32;
+    let mut noise = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        #[allow(clippy::cast_precision_loss)]
+        let unit = (seed >> 8) as f32 / (1u32 << 24) as f32;
+        (unit - 0.5) * 0.12
+    };
+    let audio: Vec<f32> = samples
+        .iter()
+        .chain(&samples)
+        .chain(&samples)
+        .map(|s| s + noise())
+        .collect();
+    let plain = serde_json::json!({ "audio_data": audio, "sample_rate": sr, "language": "en" });
+    let mut asked = plain.clone();
+    asked["options"] = serde_json::json!({ "words": true });
+
+    let (code, without) = backend.transcribe_body(&plain).await;
+    let text = transcription(code, &without);
+    assert!(without.get("words").is_none(), "{without}");
+    let (code, with) = backend.transcribe_body(&asked).await;
+    assert_eq!(
+        transcription(code, &with),
+        text,
+        "asking for words changed the text"
+    );
+    eprintln!("words: {}", with["words"]);
+
+    let words = with["words"].as_array().expect("words");
+    assert!(
+        words
+            .iter()
+            .map(|w| w["text"].as_str().unwrap())
+            .eq(text.split_whitespace()),
+        "the words line up with the transcript"
+    );
+    let mut guesses = 0;
+    for word in words {
+        let object = word.as_object().unwrap();
+        assert!(
+            object
+                .keys()
+                .all(|k| ["text", "confidence", "alternatives"].contains(&k.as_str())),
+            "{word}"
+        );
+        let confidence = word["confidence"].as_f64().unwrap();
+        assert!((0.0..=1.0).contains(&confidence), "{word}");
+        if let Some(alternatives) = word.get("alternatives") {
+            let alternatives = alternatives.as_array().unwrap();
+            assert!((1..=3).contains(&alternatives.len()), "{word}");
+            for guess in alternatives {
+                let guess = guess.as_str().unwrap();
+                assert!(
+                    !guess.is_empty() && !guess.contains(char::is_whitespace),
+                    "{word}"
+                );
+            }
+            guesses += alternatives.len();
+        }
+    }
+    eprintln!("{} words, {guesses} alternatives", words.len());
+}

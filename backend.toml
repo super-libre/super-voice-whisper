@@ -15,10 +15,10 @@
   version     = "0.4.0"
   kind        = "subprocess"
   entrypoint  = "super-voice-backend-whisper"
-  # v3: the daemon keeps a cache directory for the GPU kernels a first load
-  # builds, and reads the load's progress, so an older daemon neither rebuilds
-  # them on every load nor cuts a slow first load off.
-  contract    = "v3"
+  # v5: every model reports how sure it is of each word. Super Voice 0.4.0 is
+  # the first daemon to read it.
+  contract    = "v5"
+  product     = "super-voice"
   license     = "GPL-3.0-only"
   description = "Local Whisper speech-to-text."
 
@@ -261,12 +261,9 @@
     { url = "https://huggingface.co/openai/whisper-tiny/resolve/169d4a4341b33bc18d8881c4b69c2e104e1cc0af/model.safetensors", destination = "models/whisper-tiny/model.safetensors", sha256 = "7ebd0e69e78190ffe1438491fa05cc1f5c1aa3a4c4db3bc1723adbb551ea2395" },
   ]
 
-  # Per-word confidence (contract-draft.md): `words` with each word's
-  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
-  # `options.words = "alternatives"` the other likeliest first tokens that
-  # begin a word. No calibration curve is measured yet.
-  [models.word_confidence]
-    reports = "alternatives"
+  # Per-word confidence: each word's least likely token's probability, and
+  # up to three other words the model weighed.
+  reports_word_confidence = true
 
 [[models]]
   name                   = "whisper-tiny.en"
@@ -285,12 +282,9 @@
     { url = "https://huggingface.co/openai/whisper-tiny.en/resolve/87c7102498dcde7456f24cfd30239ca606ed9063/model.safetensors", destination = "models/whisper-tiny.en/model.safetensors", sha256 = "db59695928ded6043adaef491a53ef4e12da9611184d77c53baa691a60b958ad" },
   ]
 
-  # Per-word confidence (contract-draft.md): `words` with each word's
-  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
-  # `options.words = "alternatives"` the other likeliest first tokens that
-  # begin a word. No calibration curve is measured yet.
-  [models.word_confidence]
-    reports = "alternatives"
+  # Per-word confidence: each word's least likely token's probability, and
+  # up to three other words the model weighed.
+  reports_word_confidence = true
 
 [[models]]
   name                   = "whisper-base"
@@ -410,12 +404,9 @@
     { url = "https://huggingface.co/openai/whisper-base/resolve/e37978b90ca9030d5170a5c07aadb050351a65bb/model.safetensors", destination = "models/whisper-base/model.safetensors", sha256 = "07cadb9f25677c8d50df603e66a98fbd842cce45047139baeb16e6219a1e807b" },
   ]
 
-  # Per-word confidence (contract-draft.md): `words` with each word's
-  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
-  # `options.words = "alternatives"` the other likeliest first tokens that
-  # begin a word. No calibration curve is measured yet.
-  [models.word_confidence]
-    reports = "alternatives"
+  # Per-word confidence: each word's least likely token's probability, and
+  # up to three other words the model weighed.
+  reports_word_confidence = true
 
 [[models]]
   name                   = "whisper-base.en"
@@ -434,12 +425,9 @@
     { url = "https://huggingface.co/openai/whisper-base.en/resolve/911407f4214e0e1d82085af863093ec0b66f9cd6/model.safetensors", destination = "models/whisper-base.en/model.safetensors", sha256 = "d4dd5542fd6a1d35639e21384238f3bfe6c557c849d392b5905d33ee29e71db5" },
   ]
 
-  # Per-word confidence (contract-draft.md): `words` with each word's
-  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
-  # `options.words = "alternatives"` the other likeliest first tokens that
-  # begin a word. No calibration curve is measured yet.
-  [models.word_confidence]
-    reports = "alternatives"
+  # Per-word confidence: each word's least likely token's probability, and
+  # up to three other words the model weighed.
+  reports_word_confidence = true
 
 [[models]]
   name                   = "whisper-small"
@@ -559,12 +547,9 @@
     { url = "https://huggingface.co/openai/whisper-small/resolve/973afd24965f72e36ca33b3055d56a652f456b4d/model.safetensors", destination = "models/whisper-small/model.safetensors", sha256 = "1d7734884874f1a1513ed9aa760a4f8e97aaa02fd6d93a3a85d27b2ae9ca596b" },
   ]
 
-  # Per-word confidence (contract-draft.md): `words` with each word's
-  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
-  # `options.words = "alternatives"` the other likeliest first tokens that
-  # begin a word. No calibration curve is measured yet.
-  [models.word_confidence]
-    reports = "alternatives"
+  # Per-word confidence: each word's least likely token's probability, and
+  # up to three other words the model weighed.
+  reports_word_confidence = true
 
 [[models]]
   name                   = "whisper-small.en"
@@ -583,12 +568,9 @@
     { url = "https://huggingface.co/openai/whisper-small.en/resolve/e8727524f962ee844a7319d92be39ac1bd25655a/model.safetensors", destination = "models/whisper-small.en/model.safetensors", sha256 = "6014ac49b506df900f66f4aca6b0801eed7245594ace97bcaf73e0ae5b863066" },
   ]
 
-  # Per-word confidence (contract-draft.md): `words` with each word's
-  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
-  # `options.words = "alternatives"` the other likeliest first tokens that
-  # begin a word. No calibration curve is measured yet.
-  [models.word_confidence]
-    reports = "alternatives"
+  # Per-word confidence: each word's least likely token's probability, and
+  # up to three other words the model weighed.
+  reports_word_confidence = true
 
 [[models]]
   name                   = "whisper-medium"
@@ -708,12 +690,9 @@
     { url = "https://huggingface.co/openai/whisper-medium/resolve/abdf7c39ab9d0397620ccaea8974cc764cd0953e/model.safetensors", destination = "models/whisper-medium/model.safetensors", sha256 = "62f73550fa6db24b0c6f6c5962bd0dae80fa644e93cde9cd9c3792971b47fd28" },
   ]
 
-  # Per-word confidence (contract-draft.md): `words` with each word's
-  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
-  # `options.words = "alternatives"` the other likeliest first tokens that
-  # begin a word. No calibration curve is measured yet.
-  [models.word_confidence]
-    reports = "alternatives"
+  # Per-word confidence: each word's least likely token's probability, and
+  # up to three other words the model weighed.
+  reports_word_confidence = true
 
 [[models]]
   name                   = "whisper-medium.en"
@@ -732,12 +711,9 @@
     { url = "https://huggingface.co/openai/whisper-medium.en/resolve/2e98eb6279edf5095af0c8dedb36bdec0acd172b/model.safetensors", destination = "models/whisper-medium.en/model.safetensors", sha256 = "8f731340f569588236c21f794c33e83b7cc5a297511d2bdc30117ea969004311" },
   ]
 
-  # Per-word confidence (contract-draft.md): `words` with each word's
-  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
-  # `options.words = "alternatives"` the other likeliest first tokens that
-  # begin a word. No calibration curve is measured yet.
-  [models.word_confidence]
-    reports = "alternatives"
+  # Per-word confidence: each word's least likely token's probability, and
+  # up to three other words the model weighed.
+  reports_word_confidence = true
 
 [[models]]
   name                   = "whisper-large"
@@ -857,12 +833,9 @@
     { url = "https://huggingface.co/openai/whisper-large/resolve/4ef9b41f0d4fe232daafdb5f76bb1dd8b23e01d7/model.safetensors", destination = "models/whisper-large/model.safetensors", sha256 = "27d753181b54178da228555dbc57fe639f6624ca470d83d35e500b22df0ab7e6" },
   ]
 
-  # Per-word confidence (contract-draft.md): `words` with each word's
-  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
-  # `options.words = "alternatives"` the other likeliest first tokens that
-  # begin a word. No calibration curve is measured yet.
-  [models.word_confidence]
-    reports = "alternatives"
+  # Per-word confidence: each word's least likely token's probability, and
+  # up to three other words the model weighed.
+  reports_word_confidence = true
 
 [[models]]
   name                   = "whisper-large-v3-turbo"
@@ -986,9 +959,6 @@
     { url = "https://huggingface.co/openai/whisper-large-v3-turbo/resolve/41f01f3fe87f28c78e2fbf8b568835947dd65ed9/model.safetensors", destination = "models/whisper-large-v3-turbo/model.safetensors", sha256 = "542566a422ae4f3fd23f1ba11add198fca01bbf82e66e6a2857b3f608b1eb9d1" },
   ]
 
-  # Per-word confidence (contract-draft.md): `words` with each word's
-  # `q4km.token_min` (or `f16.token_min` when dense) score, and with
-  # `options.words = "alternatives"` the other likeliest first tokens that
-  # begin a word. No calibration curve is measured yet.
-  [models.word_confidence]
-    reports = "alternatives"
+  # Per-word confidence: each word's least likely token's probability, and
+  # up to three other words the model weighed.
+  reports_word_confidence = true

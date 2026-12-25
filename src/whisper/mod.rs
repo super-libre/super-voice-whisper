@@ -127,10 +127,10 @@ impl Precision {
         )
     }
 
-    /// The weights part of the scorer id (`contract-draft.md` 1.3) for a model
-    /// computing in `dtype`: the dtype's name when every weight is dense, and
-    /// otherwise the decoder's mix, then the encoder's and the head's where
-    /// they differ from the default. Only `[a-z0-9-]`.
+    /// The name of the weights build of a model computing in `dtype`, which
+    /// the marker of a finished warm-up carries: the dtype's name when every
+    /// weight is dense, and otherwise the decoder's mix, then the encoder's
+    /// and the head's where they differ from the default. Only `[a-z0-9-]`.
     #[must_use]
     pub fn weights_id(self, dtype: DType) -> String {
         if !self.any_blocks() {

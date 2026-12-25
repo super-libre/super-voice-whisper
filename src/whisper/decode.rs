@@ -21,7 +21,7 @@
 //! # Scores
 //!
 //! A scored step also returns what a word's confidence is made of
-//! (`contract-draft.md` 1.3): the probability of its choice under the softmax
+//! (see [`crate::words`]): the probability of its choice under the softmax
 //! at temperature 1, after the suppressed tokens are masked out, and the
 //! [`TOP_K`] likeliest tokens with theirs. That is a log-sum-exp and [`TOP_K`]
 //! argmaxes over the vocabulary, in the graph; the host stores the row by

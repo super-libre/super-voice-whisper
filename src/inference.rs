@@ -44,7 +44,7 @@ use crate::whisper::config::WhisperConfig;
 use crate::whisper::decode::{Fed, StepDecoder, TOP_K, finish_read, start_read};
 use crate::whisper::model::{Checkpoint, DecoderState};
 use crate::whisper::{self, Precision};
-use crate::words::{self, Scored, TokenBytes, Word};
+use crate::words::{self, Guess, Scored, TokenBytes, Word};
 
 const SOT_TOKEN: &str = "<|startoftranscript|>";
 const EOT_TOKEN: &str = "<|endoftext|>";
@@ -65,9 +65,6 @@ const WHISPER_LANGS: &[&str] = &[
     "ht", "ps", "tk", "nn", "mt", "sa", "lb", "my", "bo", "tl", "mg", "as", "tt", "haw", "ln",
     "ha", "ba", "jw", "su", "yue",
 ];
-
-/// The recipe part of the scorer id (`contract-draft.md` 1.3).
-const RECIPE: &str = "token_min";
 
 /// Where CubeCL keeps compiled kernels and the loader its blocks, when the
 /// daemon grants a place.
@@ -172,34 +169,19 @@ fn warm_up_depths(capacity: usize) -> Vec<usize> {
 /// the context.
 const SHORT_CONTEXT_PROMPT: usize = 64;
 
-/// What a request asks for besides the transcript (`options.words`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum WordsWanted {
-    #[default]
-    None,
-    Scores,
-    Alternatives,
-}
-
-impl WordsWanted {
-    /// The wire value: `none`, `scores` or `alternatives`; anything else is
-    /// none, as an option this backend does not know.
-    #[must_use]
-    pub fn parse(value: &str) -> Self {
-        match value {
-            "scores" => Self::Scores,
-            "alternatives" => Self::Alternatives,
-            _ => Self::None,
-        }
-    }
+/// Whether a request asks for its words (`options.words`): only `true` does.
+/// Anything else, absent included, asks for nothing, as an option this
+/// backend does not know.
+#[must_use]
+pub fn words_wanted(value: Option<&serde_json::Value>) -> bool {
+    matches!(value, Some(serde_json::Value::Bool(true)))
 }
 
 /// A transcription and, when asked for and traceable, its words.
 #[derive(Debug, Clone, Default)]
 pub struct Transcript {
     pub text: String,
-    /// The scorer id that says what the scores are, and the words.
-    pub words: Option<(String, Vec<Word>)>,
+    pub words: Option<Vec<Word>>,
 }
 
 /// The most memory one of CubeCL's throughput probes may take. Without a bound
@@ -365,7 +347,6 @@ pub struct WhisperEngine {
     device_name: &'static str,
     dtype: DType,
     config: WhisperConfig,
-    precision: Precision,
     mel_filters: Vec<f32>,
     sot_token: u32,
     startofprev_token: u32,
@@ -559,7 +540,6 @@ impl WhisperEngine {
             device_name,
             dtype,
             config,
-            precision,
             mel_filters,
             sot_token,
             startofprev_token,
@@ -612,12 +592,6 @@ impl WhisperEngine {
 
     pub fn device_label(&self) -> &'static str {
         self.device_name
-    }
-
-    /// What the scores this engine sends are (`contract-draft.md` 1.3): the
-    /// weights build, then the recipe.
-    pub fn scorer(&self) -> String {
-        format!("{}.{RECIPE}", self.precision.weights_id(self.dtype))
     }
 
     /// Compiles, tunes and captures what a transcription runs, so that no
@@ -751,7 +725,7 @@ impl WhisperEngine {
         sample_rate: u32,
         language: Option<&str>,
         context: &str,
-        words: WordsWanted,
+        words: bool,
     ) -> Result<Transcript> {
         self.transcribe_streaming(audio_data, sample_rate, language, context, words, |_| {})
     }
@@ -771,7 +745,7 @@ impl WhisperEngine {
         sample_rate: u32,
         language: Option<&str>,
         context: &str,
-        words: WordsWanted,
+        words: bool,
         mut on_segment: F,
     ) -> Result<Transcript> {
         let started = Instant::now();
@@ -785,7 +759,7 @@ impl WhisperEngine {
             );
         }
         let windows = audio::windows(audio_data, &self.mel_filters, self.config.num_mel_bins);
-        let scored = words != WordsWanted::None;
+        let scored = words;
         let previous = self.prompt_tokens(context)?;
 
         let mut texts: Vec<String> = Vec::new();
@@ -824,15 +798,7 @@ impl WhisperEngine {
         let text = texts.join(" ").trim().to_string();
         let words = scored
             .then(|| words::words(&text, &scored_windows, &self.token_bytes))
-            .flatten()
-            .map(|mut list| {
-                if words != WordsWanted::Alternatives {
-                    for word in &mut list {
-                        word.alternatives.clear();
-                    }
-                }
-                (self.scorer(), list)
-            });
+            .flatten();
         #[allow(clippy::cast_precision_loss)]
         let seconds = audio_data.len() as f32 / SAMPLE_RATE as f32;
         info!(
@@ -1004,7 +970,7 @@ impl WhisperEngine {
             .steps
             .read_scores(len - 1, tokens.len())
             .map_err(anyhow::Error::msg)?;
-        let choices = tokens
+        let mut choices: Vec<Scored> = tokens
             .iter()
             .zip(table.as_chunks::<{ 2 * TOP_K }>().0)
             .map(|(&id, row)| {
@@ -1019,13 +985,57 @@ impl WhisperEngine {
                     prob: probs[0],
                     alternatives: ids[1..]
                         .iter()
-                        .copied()
-                        .zip(probs[1..].iter().copied())
+                        .zip(&probs[1..])
+                        .map(|(&id, &prob)| Guess {
+                            id,
+                            prob,
+                            complete: false,
+                        })
                         .collect(),
                 }
             })
             .collect();
+        self.check_guesses(len, &mut choices)?;
         Ok((tokens, choices))
+    }
+
+    /// Marks each guess at `choices` that the decoder shows is a whole word,
+    /// so that no alternative sent is the start of a longer one: fed in place
+    /// of its choice, at that choice's position, the model's next choice
+    /// starts a new word, ends the text, or closes the word with punctuation
+    /// ([`words::ends_word`]). One unscored step per guess worth showing
+    /// ([`words::worth_checking`]): a likely word start, which a sure word
+    /// seldom has.
+    ///
+    /// Runs on the window just decoded after a prompt of `len` tokens, its
+    /// `i`th choice fed at `len + i`. A check writes its guess's keys and
+    /// values at its own position, where the step after it only reads them,
+    /// so the checks go from the last position back: each reads the window's
+    /// own context before it. The next window runs its prompt from position
+    /// 0 again.
+    fn check_guesses(&mut self, len: usize, choices: &mut [Scored]) -> Result<()> {
+        let mut reads = Vec::new();
+        for (i, choice) in choices.iter().enumerate().rev() {
+            if choice.id == self.eot_token {
+                continue;
+            }
+            for (g, guess) in choice.alternatives.iter().enumerate() {
+                if !words::worth_checking(choice.id, guess.id, guess.prob, &self.token_bytes) {
+                    continue;
+                }
+                let next = self.steps.enqueue(len + i, Fed::Host(guess.id), false);
+                // Read before the next check is queued: it writes the same
+                // output buffer, and the copy runs in stream order.
+                reads.push((i, g, start_read(next)));
+            }
+        }
+        let checked = reads.len();
+        for (i, g, read) in reads {
+            let next = finish_read(read).map_err(anyhow::Error::msg)?;
+            choices[i].alternatives[g].complete = words::ends_word(next, &self.token_bytes);
+        }
+        debug!("checked {checked} guesses for whole words");
+        Ok(())
     }
 }
 
@@ -1080,13 +1090,15 @@ mod tests {
 
     #[test]
     fn words_wanted_reads_the_wire_values() {
-        assert_eq!(WordsWanted::parse("scores"), WordsWanted::Scores);
-        assert_eq!(
-            WordsWanted::parse("alternatives"),
-            WordsWanted::Alternatives
-        );
-        assert_eq!(WordsWanted::parse("none"), WordsWanted::None);
-        assert_eq!(WordsWanted::parse("everything"), WordsWanted::None);
+        use serde_json::json;
+        assert!(words_wanted(Some(&json!(true))));
+        assert!(!words_wanted(Some(&json!(false))));
+        assert!(!words_wanted(Some(&json!("raw"))));
+        assert!(!words_wanted(Some(&json!("calibrated"))));
+        assert!(!words_wanted(Some(&json!("alternatives"))));
+        assert!(!words_wanted(Some(&json!(1))));
+        assert!(!words_wanted(Some(&json!(null))));
+        assert!(!words_wanted(None));
     }
 
     #[test]
