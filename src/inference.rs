@@ -20,8 +20,10 @@
 //! temperatures, but chose the argmax at every one, so each retry decoded the
 //! same tokens again: one decode gives the same transcript.
 //!
-//! Audio is read in 30 s windows, the last one padded with silence, as
-//! OpenAI's decoder reads it.
+//! Audio is read in 30 s windows, each padded with silence, as OpenAI's
+//! decoder reads the end of a clip. A recording longer than one window is cut
+//! where it is quiet, not every 30 s, and each window is decoded on its own:
+//! see [`crate::whisper::audio`] for why.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -755,8 +757,8 @@ impl WhisperEngine {
     }
 
     /// Streaming variant — `on_segment` is called with the accumulated
-    /// transcription after each 30 s window finishes decoding. Returns the
-    /// final transcription, with its words when `words` asks for them.
+    /// transcription after each window finishes decoding. Returns the final
+    /// transcription, with its words when `words` asks for them.
     ///
     /// # Errors
     ///

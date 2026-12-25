@@ -264,3 +264,39 @@ async fn the_context_does_not_leak_into_the_transcript() {
         "the prompt must not come back as transcript; got {text:?}"
     );
 }
+
+/// A recording longer than one 30 s window is written once, all of it. A
+/// second and a half of silence, then the bundled clip three times, is 34.5 s
+/// with the third "what your country can do for you" across second 30 and a
+/// pause before it. Cut at second 30, whisper-tiny wrote the sentence a
+/// fourth time and "can do for you" twice where the windows met; on the same
+/// kind of recording large-v3-turbo left out the words before second 30.
+#[tokio::test]
+#[ignore = "pulls ~75 MB of weights and runs CPU inference"]
+async fn a_recording_longer_than_a_window_keeps_its_words() {
+    let backend = ready_on_cpu("whisper-tiny", "openai/whisper-tiny").await;
+    let (clip, sr) = read_wav_mono_f32(JFK);
+    let mut samples = vec![0.0; 3 * sr as usize / 2];
+    samples.extend(clip.repeat(3));
+    let (code, body) = backend
+        .transcribe_with_language(&samples, sr, Some("en"))
+        .await;
+    let text = transcription(code, &body);
+    eprintln!("tiny, the clip three times: {text:?}");
+    let words: String = text
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect();
+    let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    for phrase in [
+        "ask not what your country can do for you",
+        "ask what you can do for your country",
+    ] {
+        assert_eq!(
+            words.matches(phrase).count(),
+            3,
+            "{phrase:?} is said three times; got {text:?}"
+        );
+    }
+}
